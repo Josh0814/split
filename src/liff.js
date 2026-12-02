@@ -4,12 +4,20 @@ import { db } from "./firebase";
 
 const LIFF_ID = "2012904886-5CessCqh";
 
-export async function initLiffAndGetUser() {
-  await liff.init({ liffId: LIFF_ID });
+let initialized = false;
 
-  // 如果尚未登入 LINE，自動導向 LINE 登入畫面
+async function ensureLiffInit() {
+  if (!initialized) {
+    await liff.init({ liffId: LIFF_ID });
+    initialized = true;
+  }
+}
+
+export async function initLiffAndGetUser() {
+  await ensureLiffInit();
+
+  // 尚未登入時不自動跳轉，回傳 null 讓畫面停留在自訂的 LoginPage
   if (!liff.isLoggedIn()) {
-    liff.login();
     return null;
   }
 
@@ -27,19 +35,25 @@ export async function initLiffAndGetUser() {
   };
 
   if (!userSnap.exists()) {
-    // 第一次登入：在 Firestore users 集合建立新文件
     await setDoc(userRef, {
       ...userData,
-      paymentLink: "", // 預留個人收款連結欄位
+      paymentLink: "",
       createdAt: serverTimestamp(),
     });
   } else {
-    // 已存在：更新最新頭像與名稱
     await setDoc(userRef, userData, { merge: true });
   }
 
   const finalSnap = await getDoc(userRef);
   return finalSnap.data();
+}
+
+// 只有在使用者點擊「使用 LINE 帳號登入」時才執行跳轉
+export async function loginWithLiff() {
+  await ensureLiffInit();
+  if (!liff.isLoggedIn()) {
+    liff.login();
+  }
 }
 
 export function logoutLiff() {
