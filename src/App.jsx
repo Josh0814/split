@@ -103,8 +103,16 @@ export default function App() {
     const owed = {};
     const settled = {};
 
+    const validExpenseIds = new Set(
+      expenseList.map((e) => e.id).filter(Boolean)
+    );
+
+    const validSplitList = splitList.filter(
+      (s) => !s.expenseId || validExpenseIds.has(s.expenseId)
+    );
+
     const expenseIdsWithSplit = new Set(
-      splitList.map((s) => s.expenseId).filter(Boolean)
+      validSplitList.map((s) => s.expenseId).filter(Boolean)
     );
 
     for (const e of expenseList) {
@@ -136,7 +144,7 @@ export default function App() {
       }
     }
 
-    for (const s of splitList) {
+    for (const s of validSplitList) {
       const uid = resolveMemberKey(memberList, s.userId, s.displayName);
       if (uid) {
         owed[uid] = (owed[uid] || 0) + toSafeNumber(s.owedAmount);
