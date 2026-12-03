@@ -108,7 +108,7 @@ export default function App() {
     );
 
     const validSplitList = splitList.filter(
-      (s) => !s.expenseId || validExpenseIds.has(s.expenseId)
+      (s) => s.expenseId && validExpenseIds.has(s.expenseId)
     );
 
     const expenseIdsWithSplit = new Set(
