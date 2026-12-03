@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
+import { doc, getDoc } from "firebase/firestore";
+import { db } from "./firebase";
 import {
   initLiffAndGetUser,
   loginWithLiff,
@@ -56,14 +58,15 @@ export default function App() {
   const [groups, setGroups] = useState([]);
   const [groupSnapshots, setGroupSnapshots] = useState({});
   const [activeGroup, setActiveGroup] = useState(null);
-  const [groupSubTab, setGroupSubTab] = useState("overview"); // overview | expenses | settle | invite | settings
+  const [groupSubTab, setGroupSubTab] = useState("overview");
 
   const [members, setMembers] = useState([]);
+  const [paymentMap, setPaymentMap] = useState({});
   const [expenses, setExpenses] = useState([]);
   const [splitDetails, setSplitDetails] = useState([]);
   const [settlements, setSettlements] = useState([]);
 
-  const [modalMode, setModalMode] = useState(null); // create | join | payment
+  const [modalMode, setModalMode] = useState(null);
   const [showAddExpense, setShowAddExpense] = useState(false);
   const [groupName, setGroupName] = useState("");
   const [groupDesc, setGroupDesc] = useState("");
@@ -103,6 +106,31 @@ export default function App() {
       const net = Number((p - o + (settled[m.userId] || 0)).toFixed(2));
       return { ...m, paid: p, owed: o, net };
     });
+  }
+
+  async function loadMemberPaymentLinks(memberList, currentUser) {
+    const map = {};
+    if (currentUser?.userId && currentUser?.paymentLink) {
+      map[currentUser.userId] = currentUser.paymentLink.trim();
+    }
+
+    await Promise.all(
+      memberList.map(async (m) => {
+        if (!m.userId || String(m.userId).startsWith("guest_")) return;
+        if (map[m.userId]) return;
+        try {
+          const snap = await getDoc(doc(db, "users", m.userId));
+          if (snap.exists()) {
+            const link = String(snap.data()?.paymentLink || "").trim();
+            if (link) map[m.userId] = link;
+          }
+        } catch {
+          // 忽略單一成員讀取失敗，不阻斷群組載入
+        }
+      })
+    );
+
+    setPaymentMap(map);
   }
 
   async function loadGroupsAndStats(userId) {
@@ -187,6 +215,7 @@ export default function App() {
     setShowAddExpense(false);
     setExpenses([]);
     setMembers([]);
+    setPaymentMap({});
     setSplitDetails([]);
     setSettlements([]);
 
@@ -207,8 +236,27 @@ export default function App() {
           ""
       );
       setSelectedParticipantIds(mList.map((m) => m.userId));
+      await loadMemberPaymentLinks(mList, currentUser);
     } catch (err) {
       setActionMsg(err.message || "載入群組資料失敗");
+    }
+  }
+
+  async function handleCopyText(text, successMsg) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const temp = document.createElement("textarea");
+        temp.value = text;
+        document.body.appendChild(temp);
+        temp.select();
+        document.execCommand("copy");
+        document.body.removeChild(temp);
+      }
+      setActionMsg(successMsg);
+    } catch {
+      setActionMsg("複製失敗，請手動選取複製");
     }
   }
 
@@ -335,7 +383,14 @@ export default function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-inner">
-          <div style={{ display: "flex", alignItems: "center", gap: "1rem", flexWrap: "wrap" }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "1rem",
+              flexWrap: "wrap",
+            }}
+          >
             <div
               className="brand-badge"
               onClick={() => {
@@ -351,7 +406,11 @@ export default function App() {
               <>
                 <select
                   className="select-dark"
-                  style={{ width: "auto", minWidth: "150px", padding: "0.35rem 0.65rem" }}
+                  style={{
+                    width: "auto",
+                    minWidth: "150px",
+                    padding: "0.35rem 0.65rem",
+                  }}
                   value={activeGroup.id}
                   onChange={(e) => {
                     const target = groups.find((g) => g.id === e.target.value);
@@ -376,7 +435,9 @@ export default function App() {
                     <button
                       key={tab.id}
                       type="button"
-                      className={`nav-link-btn ${groupSubTab === tab.id ? "active" : ""}`}
+                      className={`nav-link-btn ${
+                        groupSubTab === tab.id ? "active" : ""
+                      }`}
                       onClick={() => setGroupSubTab(tab.id)}
                     >
                       {tab.label}
@@ -449,8 +510,15 @@ export default function App() {
               <h1 style={{ margin: 0, fontSize: "1.6rem" }}>
                 嗨，{user.displayName}
               </h1>
-              <p style={{ margin: "0.3rem 0 0", color: "#9ca3af", fontSize: "0.92rem" }}>
-                你有 {groups.length} 個群組，其中 {overallStats.unsettledGroups} 個尚未結清
+              <p
+                style={{
+                  margin: "0.3rem 0 0",
+                  color: "#9ca3af",
+                  fontSize: "0.92rem",
+                }}
+              >
+                你有 {groups.length} 個群組，其中 {overallStats.unsettledGroups}{" "}
+                個尚未結清
               </p>
             </div>
 
@@ -552,7 +620,9 @@ export default function App() {
               })}
             </div>
 
-            <div style={{ marginTop: "1.25rem", display: "flex", gap: "0.65rem" }}>
+            <div
+              style={{ marginTop: "1.25rem", display: "flex", gap: "0.65rem" }}
+            >
               <button
                 type="button"
                 className="btn btn-primary"
@@ -618,7 +688,9 @@ export default function App() {
                       {formatNTD(Math.abs(myGroupBalance))}
                     </div>
                   </div>
-                  <div style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap" }}>
+                  <div
+                    style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap" }}
+                  >
                     <button
                       type="button"
                       className="btn-hero-light"
@@ -653,7 +725,10 @@ export default function App() {
                       <button
                         type="button"
                         className="btn btn-secondary"
-                        style={{ padding: "0.3rem 0.65rem", fontSize: "0.82rem" }}
+                        style={{
+                          padding: "0.3rem 0.65rem",
+                          fontSize: "0.82rem",
+                        }}
                         onClick={() => setGroupSubTab("expenses")}
                       >
                         全部 {expenses.length} 筆
@@ -665,7 +740,13 @@ export default function App() {
                         還沒有帳目，點「＋ 新增帳目」記第一筆吧！
                       </p>
                     ) : (
-                      <div style={{ display: "flex", flexDirection: "column", gap: "0.7rem" }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "0.7rem",
+                        }}
+                      >
                         {expenses.slice(0, 4).map((exp) => (
                           <div
                             key={exp.id}
@@ -679,7 +760,12 @@ export default function App() {
                           >
                             <div>
                               <strong>{exp.title}</strong>
-                              <div style={{ fontSize: "0.82rem", color: "#9ca3af" }}>
+                              <div
+                                style={{
+                                  fontSize: "0.82rem",
+                                  color: "#9ca3af",
+                                }}
+                              >
                                 {exp.paidByName} 付款 ・{" "}
                                 {exp.participantIds?.length || 0} 人平分
                               </div>
@@ -695,11 +781,19 @@ export default function App() {
                     <h3 style={{ marginTop: 0, marginBottom: "0.85rem" }}>
                       成員收支
                     </h3>
-                    <div style={{ display: "flex", flexDirection: "column", gap: "0.8rem" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "0.8rem",
+                      }}
+                    >
                       {balances.map((b, idx) => {
                         const pct = Math.min(
                           100,
-                          Math.round((Math.abs(toSafeNumber(b.net)) / maxAbsNet) * 100)
+                          Math.round(
+                            (Math.abs(toSafeNumber(b.net)) / maxAbsNet) * 100
+                          )
                         );
                         const isPositive = b.net > 0;
                         const isNegative = b.net < 0;
@@ -713,7 +807,13 @@ export default function App() {
                                 marginBottom: "0.3rem",
                               }}
                             >
-                              <div style={{ display: "flex", alignItems: "center", gap: "0.55rem" }}>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: "0.55rem",
+                                }}
+                              >
                                 <span
                                   className="mini-avatar"
                                   style={{
@@ -767,8 +867,20 @@ export default function App() {
             )}
 
             {groupSubTab === "expenses" && (
-              <div style={{ display: "flex", flexDirection: "column", gap: "0.9rem" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "0.9rem",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                  }}
+                >
                   <h2 style={{ margin: 0, fontSize: "1.25rem" }}>
                     帳目明細（{expenses.length} 筆）
                   </h2>
@@ -847,21 +959,38 @@ export default function App() {
                       />
                     </div>
 
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: "0.45rem", marginBottom: "0.8rem" }}>
-                      {["餐飲", "交通", "住宿", "門票", "購物", "其他"].map((cat) => (
-                        <button
-                          key={cat}
-                          type="button"
-                          className={`chip-btn ${expenseCategory === cat ? "active" : ""}`}
-                          onClick={() => setExpenseCategory(cat)}
-                        >
-                          {cat}
-                        </button>
-                      ))}
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        gap: "0.45rem",
+                        marginBottom: "0.8rem",
+                      }}
+                    >
+                      {["餐飲", "交通", "住宿", "門票", "購物", "其他"].map(
+                        (cat) => (
+                          <button
+                            key={cat}
+                            type="button"
+                            className={`chip-btn ${
+                              expenseCategory === cat ? "active" : ""
+                            }`}
+                            onClick={() => setExpenseCategory(cat)}
+                          >
+                            {cat}
+                          </button>
+                        )
+                      )}
                     </div>
 
                     <div style={{ marginBottom: "0.75rem" }}>
-                      <label style={{ fontSize: "0.85rem", color: "#9ca3af", marginRight: "0.5rem" }}>
+                      <label
+                        style={{
+                          fontSize: "0.85rem",
+                          color: "#9ca3af",
+                          marginRight: "0.5rem",
+                        }}
+                      >
                         誰付的錢：
                       </label>
                       <select
@@ -878,9 +1007,19 @@ export default function App() {
                       </select>
                     </div>
 
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: "0.65rem", marginBottom: "0.9rem" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        gap: "0.65rem",
+                        marginBottom: "0.9rem",
+                      }}
+                    >
                       {members.map((m) => (
-                        <label key={m.userId} style={{ fontSize: "0.88rem", cursor: "pointer" }}>
+                        <label
+                          key={m.userId}
+                          style={{ fontSize: "0.88rem", cursor: "pointer" }}
+                        >
                           <input
                             type="checkbox"
                             checked={selectedParticipantIds.includes(m.userId)}
@@ -935,55 +1074,147 @@ export default function App() {
                       目前帳目皆已打平！
                     </p>
                   ) : (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-                      {transfers.map((t, idx) => (
-                        <div
-                          key={idx}
-                          style={{
-                            display: "flex",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                            gap: "0.5rem",
-                            flexWrap: "wrap",
-                            paddingBottom: "0.6rem",
-                            borderBottom: "1px solid #232730",
-                          }}
-                        >
-                          <span>
-                            <strong>{t.fromUserName}</strong> →{" "}
-                            <strong>{t.toUserName}</strong>{" "}
-                            <strong style={{ color: "#fbbf24" }}>
-                              {formatNTD(t.amount)}
-                            </strong>
-                          </span>
-                          <button
-                            type="button"
-                            className="btn btn-success"
-                            onClick={async () => {
-                              try {
-                                await recordSettlement({
-                                  groupId: activeGroup.id,
-                                  ...t,
-                                });
-                                setActionMsg("已記錄還款");
-                                await openGroup(activeGroup, user, "settle");
-                                await loadGroupsAndStats(user.userId);
-                              } catch (err) {
-                                setActionMsg(err.message || "記錄還款失敗");
-                              }
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "0.85rem",
+                      }}
+                    >
+                      {transfers.map((t, idx) => {
+                        const recipientLink = paymentMap[t.toUserId] || "";
+                        const isUrl = /^https?:\/\//i.test(recipientLink);
+
+                        return (
+                          <div
+                            key={idx}
+                            style={{
+                              padding: "0.75rem",
+                              borderRadius: "10px",
+                              backgroundColor: "#0f1115",
+                              border: "1px solid #232730",
                             }}
                           >
-                            標記已還款
-                          </button>
-                        </div>
-                      ))}
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                gap: "0.5rem",
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <span>
+                                <strong>{t.fromUserName}</strong> →{" "}
+                                <strong>{t.toUserName}</strong>{" "}
+                                <strong style={{ color: "#fbbf24" }}>
+                                  {formatNTD(t.amount)}
+                                </strong>
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-success"
+                                onClick={async () => {
+                                  try {
+                                    await recordSettlement({
+                                      groupId: activeGroup.id,
+                                      ...t,
+                                    });
+                                    setActionMsg("已記錄還款");
+                                    await openGroup(
+                                      activeGroup,
+                                      user,
+                                      "settle"
+                                    );
+                                    await loadGroupsAndStats(user.userId);
+                                  } catch (err) {
+                                    setActionMsg(err.message || "記錄還款失敗");
+                                  }
+                                }}
+                              >
+                                標記已還款
+                              </button>
+                            </div>
+
+                            <div
+                              style={{
+                                marginTop: "0.55rem",
+                                paddingTop: "0.55rem",
+                                borderTop: "1px dashed #232730",
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                gap: "0.5rem",
+                                flexWrap: "wrap",
+                                fontSize: "0.84rem",
+                                color: "#9ca3af",
+                              }}
+                            >
+                              <span style={{ wordBreak: "break-all" }}>
+                                {t.toUserName} 收款資訊：
+                                {recipientLink ? (
+                                  <strong style={{ color: "#e5e7eb" }}>
+                                    {recipientLink}
+                                  </strong>
+                                ) : (
+                                  <span>尚未設定收款資訊</span>
+                                )}
+                              </span>
+
+                              {recipientLink && (
+                                <div
+                                  style={{ display: "flex", gap: "0.4rem" }}
+                                >
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    style={{
+                                      padding: "0.25rem 0.55rem",
+                                      fontSize: "0.78rem",
+                                    }}
+                                    onClick={() =>
+                                      handleCopyText(
+                                        recipientLink,
+                                        `已複製 ${t.toUserName} 的收款資訊！`
+                                      )
+                                    }
+                                  >
+                                    複製收款資訊
+                                  </button>
+                                  {isUrl && (
+                                    <a
+                                      href={recipientLink}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="btn btn-secondary"
+                                      style={{
+                                        padding: "0.25rem 0.55rem",
+                                        fontSize: "0.78rem",
+                                        textDecoration: "none",
+                                      }}
+                                    >
+                                      開啟連結
+                                    </a>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
 
                 <div className="card-surface">
                   <h3 style={{ marginTop: 0 }}>每人淨額</h3>
-                  <div style={{ display: "flex", flexDirection: "column", gap: "0.6rem" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "0.6rem",
+                    }}
+                  >
                     {balances.map((b) => (
                       <div
                         key={b.id || b.userId}
@@ -1072,7 +1303,11 @@ export default function App() {
                         setActionMsg(err.message || "新增友人失敗");
                       }
                     }}
-                    style={{ display: "flex", gap: "0.5rem", marginBottom: "0.85rem" }}
+                    style={{
+                      display: "flex",
+                      gap: "0.5rem",
+                      marginBottom: "0.85rem",
+                    }}
                   >
                     <input
                       type="text"
@@ -1085,7 +1320,13 @@ export default function App() {
                       ＋ 加入
                     </button>
                   </form>
-                  <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "0.5rem",
+                    }}
+                  >
                     {members.map((m) => (
                       <div
                         key={m.id || m.userId}
@@ -1169,7 +1410,13 @@ export default function App() {
                   value={groupDesc}
                   onChange={(e) => setGroupDesc(e.target.value)}
                 />
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.5rem" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "flex-end",
+                    gap: "0.5rem",
+                  }}
+                >
                   <button
                     type="button"
                     className="btn btn-secondary"
@@ -1215,7 +1462,13 @@ export default function App() {
                   required
                   autoFocus
                 />
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.5rem" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "flex-end",
+                    gap: "0.5rem",
+                  }}
+                >
                   <button
                     type="button"
                     className="btn btn-secondary"
@@ -1257,7 +1510,13 @@ export default function App() {
                   onChange={(e) => setPaymentLinkInput(e.target.value)}
                   autoFocus
                 />
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.5rem" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "flex-end",
+                    gap: "0.5rem",
+                  }}
+                >
                   <button
                     type="button"
                     className="btn btn-secondary"
