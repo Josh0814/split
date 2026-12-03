@@ -62,3 +62,30 @@ export function logoutLiff() {
     window.location.reload();
   }
 }
+
+// 分享群組邀請：支援 LINE shareTargetPicker，否則複製邀請文字到剪貼簿
+export async function shareGroupInvite({ groupName, inviteCode }) {
+  await ensureLiffInit();
+
+  const baseUrl = `${window.location.origin}${window.location.pathname}`;
+  const inviteUrl = `${baseUrl}?invite=${encodeURIComponent(inviteCode)}`;
+  const shareText = `邀請你加入「${groupName}」一起記帳分帳！\n邀請碼：${inviteCode}\n加入連結：${inviteUrl}`;
+
+  if (liff.isInClient() && liff.isApiAvailable("shareTargetPicker")) {
+    const res = await liff.shareTargetPicker([
+      {
+        type: "text",
+        text: shareText,
+      },
+    ]);
+    if (res) {
+      return { sharedViaLine: true, inviteUrl };
+    }
+    return { cancelled: true, inviteUrl };
+  }
+
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(shareText);
+  }
+  return { sharedViaLine: false, inviteUrl };
+}
