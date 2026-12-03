@@ -1,13 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  query,
-  where,
-} from "firebase/firestore";
+import { doc, getDoc } from "firebase/firestore";
 import { db } from "./firebase";
 import {
   initLiffAndGetUser,
@@ -21,6 +13,7 @@ import {
   getUserGroups,
   getGroupMembers,
   addGuestMemberToGroup,
+  leaveGroup,
 } from "./services/groupService";
 import {
   addExpenseWithEqualSplit,
@@ -48,7 +41,7 @@ const AVATAR_COLORS = ["#f0542c", "#10b981", "#8b5cf6", "#f59e0b", "#3b82f6"];
 function toSafeNumber(val) {
   const num = Number(val);
   if (!Number.isFinite(num)) return 0;
-  if (Math.abs(num) > 100_000_000) return 0;
+  if (Math.abs(num) > 999_999_999_999_999) return 0;
   return num;
 }
 
@@ -124,7 +117,6 @@ export default function App() {
         paid[payerKey] = (paid[payerKey] || 0) + amt;
       }
 
-      // 若這筆消費在 splitDetails 裡沒有明細，則退回用 participantIds 平均分攤
       if (!e.id || !expenseIdsWithSplit.has(e.id)) {
         const rawParticipants =
           Array.isArray(e.participantIds) && e.participantIds.length > 0
@@ -316,18 +308,7 @@ export default function App() {
 
     setLeavingGroup(true);
     try {
-      const membersCol = collection(db, "groups", activeGroup.id, "members");
-      const directRef = doc(db, "groups", activeGroup.id, "members", user.userId);
-      const directSnap = await getDoc(directRef);
-
-      if (directSnap.exists()) {
-        await deleteDoc(directRef);
-      } else {
-        const q = query(membersCol, where("userId", "==", user.userId));
-        const querySnap = await getDocs(q);
-        await Promise.all(querySnap.docs.map((d) => deleteDoc(d.ref)));
-      }
-
+      await leaveGroup({ groupId: activeGroup.id, userId: user.userId });
       const leftName = activeGroup.name;
       setActiveGroup(null);
       setMembers([]);

@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -167,4 +168,15 @@ export async function updateGroupInfo(groupId, { name, description }) {
     description: description.trim(),
     updatedAt: serverTimestamp(),
   });
+}
+
+/**
+ * 退出群組（刪除 groupMembers 中對應的成員文件）
+ */
+export async function leaveGroup({ groupId, userId }) {
+  if (!groupId || !userId) {
+    throw new Error("缺少群組或使用者資訊。");
+  }
+  const memberId = `${groupId}_${userId}`;
+  await deleteDoc(doc(db, "groupMembers", memberId));
 }
