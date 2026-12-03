@@ -17,6 +17,7 @@ import {
 } from "./services/groupService";
 import {
   addExpenseWithEqualSplit,
+  addExpenseWithCustomSplit,
   getGroupExpenses,
   getGroupSplitDetails,
   deleteExpense,
@@ -83,6 +84,8 @@ export default function App() {
   const [expenseCategory, setExpenseCategory] = useState("餐飲");
   const [paidByUserId, setPaidByUserId] = useState("");
   const [selectedParticipantIds, setSelectedParticipantIds] = useState([]);
+  const [splitMode, setSplitMode] = useState("equal"); // "equal" | "exact"
+  const [customAmounts, setCustomAmounts] = useState({}); // { [userId]: "250" }
 
   function resolveMemberKey(memberList, rawId, rawName) {
     if (rawId) {
@@ -99,14 +102,6 @@ export default function App() {
   }
 
   function calcBalances(memberList, expenseList, splitList, settlementList) {
-    console.log("DEBUG calcBalances:", {
-      group: activeGroup?.name,
-      members: memberList,
-      expenses: expenseList,
-      splitDetails: splitList,
-      settlements: settlementList,
-    });
-
     const paid = {};
     const owed = {};
     const settled = {};
@@ -310,6 +305,7 @@ export default function App() {
           ""
       );
       setSelectedParticipantIds(mList.map((m) => m.userId || m.id));
+      setCustomAmounts({});
       await loadMemberPaymentLinks(mList, currentUser);
     } catch (err) {
       setActionMsg(err.message || "載入群組資料失敗");
@@ -883,7 +879,9 @@ export default function App() {
                                 }}
                               >
                                 {exp.paidByName} 付款 ・{" "}
-                                {exp.participantIds?.length || 0} 人平分
+                                {exp.splitType === "exact"
+                                  ? `${exp.participantIds?.length || 0} 人各別分攤`
+                                  : `${exp.participantIds?.length || 0} 人平分`}
                               </div>
                             </div>
                             <strong>{formatNTD(exp.amount)}</strong>
@@ -1013,29 +1011,75 @@ export default function App() {
                   <form
                     onSubmit={async (e) => {
                       e.preventDefault();
-                      if (!expenseTitle.trim() || !expenseAmount) return;
-                      if (selectedParticipantIds.length === 0) {
-                        setActionMsg("請至少勾選一位參與分攤的成員");
-                        return;
-                      }
+                      if (!expenseTitle.trim()) return;
+
+                      const payer =
+                        members.find((m) => m.userId === paidByUserId) || {
+                          userId: user.userId,
+                          displayName: user.displayName,
+                        };
+
                       try {
-                        const payer =
-                          members.find((m) => m.userId === paidByUserId) || {
-                            userId: user.userId,
-                            displayName: user.displayName,
-                          };
-                        const parts = members.filter((m) =>
-                          selectedParticipantIds.includes(m.userId)
-                        );
-                        await addExpenseWithEqualSplit({
-                          groupId: activeGroup.id,
-                          title: `[${expenseCategory}] ${expenseTitle.trim()}`,
-                          amount: toSafeNumber(expenseAmount),
-                          payer,
-                          participants: parts,
-                        });
+                        if (splitMode === "equal") {
+                          if (!expenseAmount) return;
+                          if (selectedParticipantIds.length === 0) {
+                            setActionMsg("請至少勾選一位參與分攤的成員");
+                            return;
+                          }
+                          const parts = members.filter((m) =>
+                            selectedParticipantIds.includes(m.userId)
+                          );
+                          await addExpenseWithEqualSplit({
+                            groupId: activeGroup.id,
+                            title: `[${expenseCategory}] ${expenseTitle.trim()}`,
+                            amount: toSafeNumber(expenseAmount),
+                            payer,
+                            participants: parts,
+                          });
+                        } else {
+                          const customList = members.map((m) => ({
+                            userId: m.userId,
+                            displayName: m.displayName,
+                            amount: toSafeNumber(customAmounts[m.userId]),
+                          }));
+                          const sumCustom = Number(
+                            customList
+                              .reduce((acc, item) => acc + item.amount, 0)
+                              .toFixed(2)
+                          );
+                          const finalTotal = expenseAmount
+                            ? toSafeNumber(expenseAmount)
+                            : sumCustom;
+
+                          if (finalTotal <= 0) {
+                            setActionMsg("請輸入各成員的消費金額");
+                            return;
+                          }
+                          if (Math.abs(sumCustom - finalTotal) > 0.01) {
+                            setActionMsg(
+                              `各別金額加總（${formatNTD(
+                                sumCustom
+                              )}）與總金額（${formatNTD(
+                                finalTotal
+                              )}）差了 ${formatNTD(
+                                Math.abs(finalTotal - sumCustom)
+                              )}`
+                            );
+                            return;
+                          }
+
+                          await addExpenseWithCustomSplit({
+                            groupId: activeGroup.id,
+                            title: `[${expenseCategory}] ${expenseTitle.trim()}`,
+                            amount: finalTotal,
+                            payer,
+                            customSplits: customList,
+                          });
+                        }
+
                         setExpenseTitle("");
                         setExpenseAmount("");
+                        setCustomAmounts({});
                         setShowAddExpense(false);
                         setActionMsg("已新增帳目");
                         await openGroup(activeGroup, user, "expenses");
@@ -1068,10 +1112,14 @@ export default function App() {
                         min="1"
                         step="any"
                         className="input-dark"
-                        placeholder="金額"
+                        placeholder={
+                          splitMode === "exact"
+                            ? "總金額（可留空自動加總）"
+                            : "總金額"
+                        }
                         value={expenseAmount}
                         onChange={(e) => setExpenseAmount(e.target.value)}
-                        required
+                        required={splitMode === "equal"}
                       />
                     </div>
 
@@ -1126,31 +1174,161 @@ export default function App() {
                     <div
                       style={{
                         display: "flex",
-                        flexWrap: "wrap",
-                        gap: "0.65rem",
-                        marginBottom: "0.9rem",
+                        alignItems: "center",
+                        gap: "0.5rem",
+                        marginBottom: "0.75rem",
                       }}
                     >
-                      {members.map((m) => (
-                        <label
-                          key={m.userId}
-                          style={{ fontSize: "0.88rem", cursor: "pointer" }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={selectedParticipantIds.includes(m.userId)}
-                            onChange={() =>
-                              setSelectedParticipantIds((p) =>
-                                p.includes(m.userId)
-                                  ? p.filter((id) => id !== m.userId)
-                                  : [...p, m.userId]
-                              )
-                            }
-                          />{" "}
-                          {m.displayName}
-                        </label>
-                      ))}
+                      <span style={{ fontSize: "0.85rem", color: "#9ca3af" }}>
+                        分攤方式：
+                      </span>
+                      <button
+                        type="button"
+                        className={`chip-btn ${
+                          splitMode === "equal" ? "active" : ""
+                        }`}
+                        onClick={() => setSplitMode("equal")}
+                      >
+                        平均分攤
+                      </button>
+                      <button
+                        type="button"
+                        className={`chip-btn ${
+                          splitMode === "exact" ? "active" : ""
+                        }`}
+                        onClick={() => setSplitMode("exact")}
+                      >
+                        各別金額（依單價）
+                      </button>
                     </div>
+
+                    {splitMode === "equal" ? (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexWrap: "wrap",
+                          gap: "0.65rem",
+                          marginBottom: "0.9rem",
+                        }}
+                      >
+                        {members.map((m) => (
+                          <label
+                            key={m.userId}
+                            style={{ fontSize: "0.88rem", cursor: "pointer" }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={selectedParticipantIds.includes(m.userId)}
+                              onChange={() =>
+                                setSelectedParticipantIds((p) =>
+                                  p.includes(m.userId)
+                                    ? p.filter((id) => id !== m.userId)
+                                    : [...p, m.userId]
+                                )
+                              }
+                            />{" "}
+                            {m.displayName}
+                          </label>
+                        ))}
+                      </div>
+                    ) : (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "0.55rem",
+                          marginBottom: "0.9rem",
+                          padding: "0.75rem",
+                          borderRadius: "10px",
+                          backgroundColor: "#0f1115",
+                          border: "1px solid #232730",
+                        }}
+                      >
+                        {members.map((m) => (
+                          <div
+                            key={m.userId}
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: "0.75rem",
+                            }}
+                          >
+                            <span style={{ fontSize: "0.9rem" }}>
+                              {m.displayName}
+                            </span>
+                            <input
+                              type="number"
+                              min="0"
+                              step="any"
+                              className="input-dark"
+                              style={{ maxWidth: "150px", textAlign: "right" }}
+                              placeholder="0"
+                              value={customAmounts[m.userId] ?? ""}
+                              onChange={(e) =>
+                                setCustomAmounts((prev) => ({
+                                  ...prev,
+                                  [m.userId]: e.target.value,
+                                }))
+                              }
+                            />
+                          </div>
+                        ))}
+
+                        {(() => {
+                          const enteredSum = Number(
+                            members
+                              .reduce(
+                                (acc, m) =>
+                                  acc + toSafeNumber(customAmounts[m.userId]),
+                                0
+                              )
+                              .toFixed(2)
+                          );
+                          const targetTotal = toSafeNumber(expenseAmount);
+                          const diff = Number(
+                            (targetTotal - enteredSum).toFixed(2)
+                          );
+
+                          return (
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                paddingTop: "0.5rem",
+                                borderTop: "1px dashed #232730",
+                                fontSize: "0.84rem",
+                                color: "#9ca3af",
+                              }}
+                            >
+                              <span>已輸入加總：{formatNTD(enteredSum)}</span>
+                              {targetTotal > 0 ? (
+                                <span
+                                  style={{
+                                    color:
+                                      Math.abs(diff) <= 0.01
+                                        ? "#22c58b"
+                                        : "#fbbf24",
+                                  }}
+                                >
+                                  {Math.abs(diff) <= 0.01
+                                    ? "金額相符 ✓"
+                                    : diff > 0
+                                    ? `還差 ${formatNTD(diff)}`
+                                    : `超出 ${formatNTD(Math.abs(diff))}`}
+                                </span>
+                              ) : (
+                                <span style={{ color: "#6ee7b7" }}>
+                                  送出時將自動帶入總金額{" "}
+                                  {formatNTD(enteredSum)}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </div>
+                    )}
 
                     <button type="submit" className="btn btn-primary">
                       確認新增
@@ -1173,7 +1351,9 @@ export default function App() {
                       <strong>{exp.title}</strong>
                       <div style={{ fontSize: "0.85rem", color: "#9ca3af" }}>
                         {exp.paidByName} 付款 ・{" "}
-                        {exp.participantIds?.length || 0} 人平分
+                        {exp.splitType === "exact"
+                          ? `${exp.participantIds?.length || 0} 人各別分攤`
+                          : `${exp.participantIds?.length || 0} 人平分`}
                       </div>
                     </div>
                     <div

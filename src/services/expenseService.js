@@ -10,14 +10,7 @@ import {
 import { db } from "../firebase";
 
 /**
- * 新增消費紀錄並建立各成員分攤明細（支援平均分攤）
- * @param {Object} params
- * @param {string} params.groupId
- * @param {string} params.title - 消費項目名稱
- * @param {number} params.amount - 總金額
- * @param {Object} params.payer - 代墊者 { userId, displayName }
- * @param {Array} params.participants - 參與分帳的成員陣列 [{ userId, displayName }]
- * @param {string} params.expenseDate - 消費日期 (YYYY-MM-DD)
+ * 新增消費紀錄並建立各成員分攤明細（平均分攤）
  */
 export async function addExpenseWithEqualSplit({
   groupId,
@@ -53,7 +46,6 @@ export async function addExpenseWithEqualSplit({
     createdAt: serverTimestamp(),
   });
 
-  // 以「分」為單位整數運算，避免浮點數誤差，餘數補在第一位成員
   const totalCents = Math.round(numericAmount * 100);
   const count = participants.length;
   const baseShareCents = Math.floor(totalCents / count);
@@ -71,6 +63,81 @@ export async function addExpenseWithEqualSplit({
       userId: member.userId,
       displayName: member.displayName,
       owedAmount,
+      isSettled: member.userId === payer.userId,
+      createdAt: serverTimestamp(),
+    });
+  });
+
+  await batch.commit();
+  return { id: expenseRef.id };
+}
+
+/**
+ * 新增消費紀錄並建立各成員自訂金額分攤明細（各別單價）
+ * @param {Array} customSplits - [{ userId, displayName, amount }]
+ */
+export async function addExpenseWithCustomSplit({
+  groupId,
+  title,
+  amount,
+  payer,
+  customSplits,
+  expenseDate,
+}) {
+  const numericAmount = Number(amount);
+  if (!title.trim()) {
+    throw new Error("請輸入消費項目名稱。");
+  }
+  if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+    throw new Error("消費總金額必須大於 0。");
+  }
+
+  const validSplits = (customSplits || [])
+    .map((s) => ({
+      userId: s.userId,
+      displayName: s.displayName,
+      owedAmount: Number(Number(s.amount || 0).toFixed(2)),
+    }))
+    .filter((s) => s.owedAmount > 0);
+
+  if (validSplits.length === 0) {
+    throw new Error("請至少輸入一位成員的分攤金額。");
+  }
+
+  const sumSplits = Number(
+    validSplits.reduce((acc, s) => acc + s.owedAmount, 0).toFixed(2)
+  );
+  if (Math.abs(sumSplits - numericAmount) > 0.01) {
+    throw new Error(
+      `各別金額加總（NT$ ${sumSplits}）與總金額（NT$ ${numericAmount}）不一致。`
+    );
+  }
+
+  const batch = writeBatch(db);
+  const expenseRef = doc(collection(db, "expenses"));
+
+  batch.set(expenseRef, {
+    groupId,
+    title: title.trim(),
+    amount: numericAmount,
+    paidBy: payer.userId,
+    paidByName: payer.displayName,
+    splitType: "exact",
+    participantIds: validSplits.map((s) => s.userId),
+    expenseDate: expenseDate || new Date().toISOString().slice(0, 10),
+    createdAt: serverTimestamp(),
+  });
+
+  validSplits.forEach((member) => {
+    const splitId = `${expenseRef.id}_${member.userId}`;
+    const splitRef = doc(db, "splitDetails", splitId);
+
+    batch.set(splitRef, {
+      expenseId: expenseRef.id,
+      groupId,
+      userId: member.userId,
+      displayName: member.displayName,
+      owedAmount: member.owedAmount,
       isSettled: member.userId === payer.userId,
       createdAt: serverTimestamp(),
     });
