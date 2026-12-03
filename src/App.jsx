@@ -19,6 +19,7 @@ import {
   addExpenseWithEqualSplit,
   getGroupExpenses,
   getGroupSplitDetails,
+  deleteExpense,
 } from "./services/expenseService";
 import {
   updateUserPaymentLink,
@@ -296,6 +297,23 @@ export default function App() {
       await loadMemberPaymentLinks(mList, currentUser);
     } catch (err) {
       setActionMsg(err.message || "載入群組資料失敗");
+    }
+  }
+
+  async function handleDeleteExpense(exp) {
+    if (!activeGroup || !user || !exp?.id) return;
+    const confirmed = window.confirm(
+      `確定要刪除「${exp.title}（${formatNTD(exp.amount)}）」嗎？刪除後分攤與結算會自動重新計算。`
+    );
+    if (!confirmed) return;
+
+    try {
+      await deleteExpense(exp.id);
+      setActionMsg(`已刪除帳目「${exp.title}」`);
+      await openGroup(activeGroup, user, "expenses");
+      await loadGroupsAndStats(user.userId);
+    } catch (err) {
+      setActionMsg(err.message || "刪除帳目失敗");
     }
   }
 
@@ -1132,6 +1150,7 @@ export default function App() {
                       display: "flex",
                       justifyContent: "space-between",
                       alignItems: "center",
+                      gap: "0.75rem",
                     }}
                   >
                     <div>
@@ -1141,7 +1160,28 @@ export default function App() {
                         {exp.participantIds?.length || 0} 人平分
                       </div>
                     </div>
-                    <strong>{formatNTD(exp.amount)}</strong>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "0.75rem",
+                      }}
+                    >
+                      <strong>{formatNTD(exp.amount)}</strong>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{
+                          padding: "0.3rem 0.65rem",
+                          fontSize: "0.82rem",
+                          color: "#f87171",
+                          borderColor: "rgba(248,113,113,0.35)",
+                        }}
+                        onClick={() => handleDeleteExpense(exp)}
+                      >
+                        刪除
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
