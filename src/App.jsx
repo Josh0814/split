@@ -99,6 +99,14 @@ export default function App() {
   }
 
   function calcBalances(memberList, expenseList, splitList, settlementList) {
+    console.log("DEBUG calcBalances:", {
+      group: activeGroup?.name,
+      members: memberList,
+      expenses: expenseList,
+      splitDetails: splitList,
+      settlements: settlementList,
+    });
+
     const paid = {};
     const owed = {};
     const settled = {};
