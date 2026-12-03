@@ -109,3 +109,26 @@ export async function getGroupSplitDetails(groupId) {
   const snap = await getDocs(q);
   return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
 }
+
+/**
+ * 刪除單筆消費紀錄及其對應的所有分攤明細
+ */
+export async function deleteExpense(expenseId) {
+  if (!expenseId) {
+    throw new Error("缺少帳目 ID。");
+  }
+
+  const batch = writeBatch(db);
+  batch.delete(doc(db, "expenses", expenseId));
+
+  const splitQuery = query(
+    collection(db, "splitDetails"),
+    where("expenseId", "==", expenseId)
+  );
+  const splitSnap = await getDocs(splitQuery);
+  splitSnap.docs.forEach((d) => {
+    batch.delete(d.ref);
+  });
+
+  await batch.commit();
+}
