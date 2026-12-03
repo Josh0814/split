@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import { doc, getDoc } from "firebase/firestore";
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  where,
+} from "firebase/firestore";
 import { db } from "./firebase";
 import {
   initLiffAndGetUser,
@@ -74,6 +82,7 @@ export default function App() {
   const [guestNameInput, setGuestNameInput] = useState("");
   const [paymentLinkInput, setPaymentLinkInput] = useState("");
   const [actionMsg, setActionMsg] = useState("");
+  const [leavingGroup, setLeavingGroup] = useState(false);
 
   const [expenseTitle, setExpenseTitle] = useState("");
   const [expenseAmount, setExpenseAmount] = useState("");
@@ -81,30 +90,86 @@ export default function App() {
   const [paidByUserId, setPaidByUserId] = useState("");
   const [selectedParticipantIds, setSelectedParticipantIds] = useState([]);
 
+  function resolveMemberKey(memberList, rawId, rawName) {
+    if (rawId) {
+      const byId = memberList.find(
+        (m) => m.userId === rawId || m.id === rawId
+      );
+      if (byId) return byId.userId || byId.id;
+    }
+    if (rawName) {
+      const byName = memberList.find((m) => m.displayName === rawName);
+      if (byName) return byName.userId || byName.id;
+    }
+    return rawId || rawName || "";
+  }
+
   function calcBalances(memberList, expenseList, splitList, settlementList) {
     const paid = {};
     const owed = {};
     const settled = {};
 
+    const expenseIdsWithSplit = new Set(
+      splitList.map((s) => s.expenseId).filter(Boolean)
+    );
+
     for (const e of expenseList) {
-      paid[e.paidBy] = (paid[e.paidBy] || 0) + toSafeNumber(e.amount);
+      const amt = toSafeNumber(e.amount);
+      const payerKey = resolveMemberKey(
+        memberList,
+        e.paidBy || e.payerId,
+        e.paidByName || e.payerName
+      );
+      if (payerKey) {
+        paid[payerKey] = (paid[payerKey] || 0) + amt;
+      }
+
+      // 若這筆消費在 splitDetails 裡沒有明細，則退回用 participantIds 平均分攤
+      if (!e.id || !expenseIdsWithSplit.has(e.id)) {
+        const rawParticipants =
+          Array.isArray(e.participantIds) && e.participantIds.length > 0
+            ? e.participantIds
+            : memberList.map((m) => m.userId || m.id);
+        const resolvedParticipants = rawParticipants
+          .map((pid) => resolveMemberKey(memberList, pid, ""))
+          .filter(Boolean);
+
+        if (resolvedParticipants.length > 0) {
+          const share = amt / resolvedParticipants.length;
+          for (const uid of resolvedParticipants) {
+            owed[uid] = (owed[uid] || 0) + share;
+          }
+        }
+      }
     }
+
     for (const s of splitList) {
-      owed[s.userId] = (owed[s.userId] || 0) + toSafeNumber(s.owedAmount);
+      const uid = resolveMemberKey(memberList, s.userId, s.displayName);
+      if (uid) {
+        owed[uid] = (owed[uid] || 0) + toSafeNumber(s.owedAmount);
+      }
     }
+
     for (const st of settlementList) {
       if (st.status === "confirmed") {
         const a = toSafeNumber(st.amount);
-        settled[st.fromUserId] = (settled[st.fromUserId] || 0) + a;
-        settled[st.toUserId] = (settled[st.toUserId] || 0) - a;
+        const fromKey = resolveMemberKey(
+          memberList,
+          st.fromUserId,
+          st.fromUserName
+        );
+        const toKey = resolveMemberKey(memberList, st.toUserId, st.toUserName);
+        if (fromKey) settled[fromKey] = (settled[fromKey] || 0) + a;
+        if (toKey) settled[toKey] = (settled[toKey] || 0) - a;
       }
     }
 
     return memberList.map((m) => {
-      const p = Number((paid[m.userId] || 0).toFixed(2));
-      const o = Number((owed[m.userId] || 0).toFixed(2));
-      const net = Number((p - o + (settled[m.userId] || 0)).toFixed(2));
-      return { ...m, paid: p, owed: o, net };
+      const key = m.userId || m.id;
+      const p = Number((paid[key] || 0).toFixed(2));
+      const o = Number((owed[key] || 0).toFixed(2));
+      const net = Number((p - o + (settled[key] || 0)).toFixed(2));
+      return { ...m, userId: key, paid: p, owed: o, net };
     });
   }
 
@@ -125,7 +190,7 @@ export default function App() {
             if (link) map[m.userId] = link;
           }
         } catch {
-          // 忽略單一成員讀取失敗，不阻斷群組載入
+          // 忽略單一成員讀取失敗
         }
       })
     );
@@ -235,10 +300,46 @@ export default function App() {
           mList[0]?.userId ||
           ""
       );
-      setSelectedParticipantIds(mList.map((m) => m.userId));
+      setSelectedParticipantIds(mList.map((m) => m.userId || m.id));
       await loadMemberPaymentLinks(mList, currentUser);
     } catch (err) {
       setActionMsg(err.message || "載入群組資料失敗");
+    }
+  }
+
+  async function handleLeaveGroup() {
+    if (!activeGroup || !user || leavingGroup) return;
+    const confirmed = window.confirm(
+      `確定要退出「${activeGroup.name}」嗎？退出後需重新輸入邀請碼或透過邀請連結才能再次加入。`
+    );
+    if (!confirmed) return;
+
+    setLeavingGroup(true);
+    try {
+      const membersCol = collection(db, "groups", activeGroup.id, "members");
+      const directRef = doc(db, "groups", activeGroup.id, "members", user.userId);
+      const directSnap = await getDoc(directRef);
+
+      if (directSnap.exists()) {
+        await deleteDoc(directRef);
+      } else {
+        const q = query(membersCol, where("userId", "==", user.userId));
+        const querySnap = await getDocs(q);
+        await Promise.all(querySnap.docs.map((d) => deleteDoc(d.ref)));
+      }
+
+      const leftName = activeGroup.name;
+      setActiveGroup(null);
+      setMembers([]);
+      setExpenses([]);
+      setSplitDetails([]);
+      setSettlements([]);
+      await loadGroupsAndStats(user.userId);
+      setActionMsg(`已退出「${leftName}」`);
+    } catch (err) {
+      setActionMsg(err.message || "退出群組失敗，請稍後再試");
+    } finally {
+      setLeavingGroup(false);
     }
   }
 
@@ -1357,9 +1458,42 @@ export default function App() {
                 <p style={{ color: "#9ca3af", marginBottom: "0.4rem" }}>
                   邀請碼：{activeGroup.inviteCode}
                 </p>
-                <p style={{ color: "#9ca3af", margin: 0 }}>
+                <p style={{ color: "#9ca3af", marginBottom: "1.25rem" }}>
                   備註說明：{activeGroup.description || "無"}
                 </p>
+
+                <div
+                  style={{
+                    paddingTop: "1rem",
+                    borderTop: "1px solid #232730",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: "0.75rem",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 700, color: "#f87171" }}>
+                      退出群組
+                    </div>
+                    <div style={{ fontSize: "0.84rem", color: "#9ca3af" }}>
+                      退出後將不再出現在你的群組列表中
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={leavingGroup}
+                    style={{
+                      borderColor: "rgba(248,113,113,0.45)",
+                      color: "#f87171",
+                    }}
+                    onClick={handleLeaveGroup}
+                  >
+                    {leavingGroup ? "退出中..." : "退出群組"}
+                  </button>
+                </div>
               </div>
             )}
           </>
