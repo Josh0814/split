@@ -1,182 +1,255 @@
 import {
   collection,
-  deleteDoc,
   doc,
   getDoc,
   getDocs,
   setDoc,
   updateDoc,
+  deleteDoc,
   query,
   where,
+  writeBatch,
   serverTimestamp,
 } from "firebase/firestore";
 import { db } from "../firebase";
 
-function generateInviteCode(length = 6) {
+/**
+ * 產生 6 碼大寫英數邀請碼（排除容易混淆的字元 I, O, 1, 0）
+ */
+export function generateInviteCode(length = 6) {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   let code = "";
-  for (let i = 0; i < length; i++) {
-    code += chars[Math.floor(Math.random() * chars.length)];
+  for (let i = 0; i < length; i += 1) {
+    const idx = Math.floor(Math.random() * chars.length);
+    code += chars[idx];
   }
   return code;
 }
 
 /**
- * 建立新分帳群組，並自動將建立者加入為 owner
+ * 建立新群組，並自動將建立者加入為群組管理員成員
  */
 export async function createGroup({ name, description = "", creatorUser }) {
-  const groupRef = doc(collection(db, "groups"));
-  const inviteCode = generateInviteCode();
+  if (!name || !name.trim()) {
+    throw new Error("請輸入群組名稱。");
+  }
+  if (!creatorUser || !creatorUser.userId) {
+    throw new Error("尚未取得使用者資訊，請重新登入。");
+  }
 
-  await setDoc(groupRef, {
+  let inviteCode = generateInviteCode(6);
+  let exists = true;
+  let attempts = 0;
+
+  while (exists && attempts < 5) {
+    const q = query(
+      collection(db, "groups"),
+      where("inviteCode", "==", inviteCode)
+    );
+    const snap = await getDocs(q);
+    if (snap.empty) {
+      exists = false;
+    } else {
+      inviteCode = generateInviteCode(6);
+      attempts += 1;
+    }
+  }
+
+  const groupRef = doc(collection(db, "groups"));
+  const groupData = {
     name: name.trim(),
     description: description.trim(),
     inviteCode,
+    settlementDeadline: "",
     createdBy: creatorUser.userId,
     status: "active",
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
-  });
+  };
+
+  await setDoc(groupRef, groupData);
 
   const memberId = `${groupRef.id}_${creatorUser.userId}`;
-  await setDoc(doc(db, "groupMembers", memberId), {
+  const memberRef = doc(db, "groupMembers", memberId);
+  await setDoc(memberRef, {
     groupId: groupRef.id,
     userId: creatorUser.userId,
-    displayName: creatorUser.displayName,
-    role: "owner",
+    displayName: creatorUser.displayName || "LINE 使用者",
+    pictureUrl: creatorUser.pictureUrl || "",
+    role: "admin",
+    isGuest: false,
     joinedAt: serverTimestamp(),
   });
 
   return {
     id: groupRef.id,
-    name: name.trim(),
-    description: description.trim(),
-    inviteCode,
+    ...groupData,
   };
 }
 
 /**
- * 透過 6 碼邀請碼加入群組
+ * 透過邀請碼加入現有群組
  */
 export async function joinGroupByInviteCode({ inviteCode, user }) {
-  const normalizedCode = inviteCode.trim().toUpperCase();
-  const q = query(
-    collection(db, "groups"),
-    where("inviteCode", "==", normalizedCode),
-    where("status", "==", "active")
-  );
-  const snapshot = await getDocs(q);
-
-  if (snapshot.empty) {
-    throw new Error("找不到對應的分帳群組，請確認邀請碼是否正確。");
+  const normalizedCode = (inviteCode || "").trim().toUpperCase();
+  if (!normalizedCode) {
+    throw new Error("請輸入邀請碼。");
+  }
+  if (!user || !user.userId) {
+    throw new Error("尚未取得使用者資訊，請重新登入。");
   }
 
-  const groupDoc = snapshot.docs[0];
+  const q = query(
+    collection(db, "groups"),
+    where("inviteCode", "==", normalizedCode)
+  );
+  const snap = await getDocs(q);
+
+  if (snap.empty) {
+    throw new Error("找不到此邀請碼對應的群組，請確認是否輸入正確。");
+  }
+
+  const groupDoc = snap.docs[0];
+  const groupData = { id: groupDoc.id, ...groupDoc.data() };
+
   const memberId = `${groupDoc.id}_${user.userId}`;
   const memberRef = doc(db, "groupMembers", memberId);
-  const existingMember = await getDoc(memberRef);
+  const memberSnap = await getDoc(memberRef);
 
-  if (!existingMember.exists()) {
+  if (!memberSnap.exists()) {
     await setDoc(memberRef, {
       groupId: groupDoc.id,
       userId: user.userId,
-      displayName: user.displayName,
+      displayName: user.displayName || "LINE 使用者",
+      pictureUrl: user.pictureUrl || "",
       role: "member",
+      isGuest: false,
       joinedAt: serverTimestamp(),
+    });
+  } else {
+    await updateDoc(memberRef, {
+      displayName: user.displayName || memberSnap.data().displayName,
+      pictureUrl: user.pictureUrl || memberSnap.data().pictureUrl || "",
     });
   }
 
-  return { id: groupDoc.id, ...groupDoc.data() };
+  return groupData;
 }
 
 /**
- * 取得目前使用者所屬的所有群組
+ * 取得使用者所參與的所有群組
  */
 export async function getUserGroups(userId) {
+  if (!userId) return [];
+
   const memberQuery = query(
     collection(db, "groupMembers"),
     where("userId", "==", userId)
   );
   const memberSnap = await getDocs(memberQuery);
 
-  const groupIds = memberSnap.docs.map((d) => d.data().groupId);
+  const groupIds = Array.from(
+    new Set(memberSnap.docs.map((d) => d.data().groupId).filter(Boolean))
+  );
+
   if (groupIds.length === 0) return [];
 
-  const groups = [];
-  for (const groupId of groupIds) {
-    const gSnap = await getDoc(doc(db, "groups", groupId));
-    if (gSnap.exists()) {
-      groups.push({ id: gSnap.id, ...gSnap.data() });
-    }
-  }
-  return groups;
+  const groupDocs = await Promise.all(
+    groupIds.map(async (gid) => {
+      const gSnap = await getDoc(doc(db, "groups", gid));
+      if (!gSnap.exists()) return null;
+      return { id: gSnap.id, ...gSnap.data() };
+    })
+  );
+
+  return groupDocs.filter((g) => g && g.status !== "archived");
 }
 
 /**
- * 取得特定群組的所有成員（於前端依 joinedAt 排序，避免複合索引需求）
+ * 取得群組內所有成員
  */
 export async function getGroupMembers(groupId) {
+  if (!groupId) return [];
   const q = query(
     collection(db, "groupMembers"),
     where("groupId", "==", groupId)
   );
   const snap = await getDocs(q);
-  const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-
-  return list.sort((a, b) => {
-    const aTime = a.joinedAt?.toMillis?.() ?? 0;
-    const bTime = b.joinedAt?.toMillis?.() ?? 0;
-    return aTime - bTime;
-  });
+  return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
 }
 
 /**
- * 手動新增未登入 LINE 的同行友人（虛擬成員）至群組
+ * 新增無 LINE 帳號的同行友人（Guest 成員）
  */
 export async function addGuestMemberToGroup({ groupId, guestName }) {
-  const trimmedName = guestName.trim();
-  if (!trimmedName) {
-    throw new Error("請輸入成員名稱。");
+  const trimmed = (guestName || "").trim();
+  if (!groupId) {
+    throw new Error("缺少群組 ID。");
+  }
+  if (!trimmed) {
+    throw new Error("請輸入同行友人姓名。");
   }
 
-  const guestUserId = `guest_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  const memberId = `${groupId}_${guestUserId}`;
+  const guestId = `guest_${Date.now()}_${Math.random()
+    .toString(36)
+    .slice(2, 6)}`;
+  const memberId = `${groupId}_${guestId}`;
+  const memberRef = doc(db, "groupMembers", memberId);
 
-  await setDoc(doc(db, "groupMembers", memberId), {
+  const guestData = {
     groupId,
-    userId: guestUserId,
-    displayName: trimmedName,
-    role: "guest",
+    userId: guestId,
+    displayName: trimmed,
+    pictureUrl: "",
+    role: "member",
+    isGuest: true,
     joinedAt: serverTimestamp(),
-  });
-
-  return {
-    id: memberId,
-    groupId,
-    userId: guestUserId,
-    displayName: trimmedName,
-    role: "guest",
   };
+
+  await setDoc(memberRef, guestData);
+  return { id: memberId, ...guestData };
 }
 
 /**
- * 更新群組名稱或說明
+ * 更新群組的結清截止日期 (YYYY-MM-DD 格式，傳入空字串代表清除期限)
  */
-export async function updateGroupInfo(groupId, { name, description }) {
-  await updateDoc(doc(db, "groups", groupId), {
-    name: name.trim(),
-    description: description.trim(),
+export async function updateGroupDeadline({ groupId, settlementDeadline }) {
+  if (!groupId) {
+    throw new Error("缺少群組 ID。");
+  }
+  const groupRef = doc(db, "groups", groupId);
+  await updateDoc(groupRef, {
+    settlementDeadline: settlementDeadline ? settlementDeadline.trim() : "",
     updatedAt: serverTimestamp(),
   });
 }
 
 /**
- * 退出群組（刪除 groupMembers 中對應的成員文件）
+ * 退出群組：移除該成員在 groupMembers 的紀錄
  */
 export async function leaveGroup({ groupId, userId }) {
   if (!groupId || !userId) {
     throw new Error("缺少群組或使用者資訊。");
   }
+
   const memberId = `${groupId}_${userId}`;
-  await deleteDoc(doc(db, "groupMembers", memberId));
+  const memberRef = doc(db, "groupMembers", memberId);
+  const memberSnap = await getDoc(memberRef);
+
+  if (memberSnap.exists()) {
+    await deleteDoc(memberRef);
+    return;
+  }
+
+  const q = query(
+    collection(db, "groupMembers"),
+    where("groupId", "==", groupId),
+    where("userId", "==", userId)
+  );
+  const snap = await getDocs(q);
+  if (!snap.empty) {
+    const batch = writeBatch(db);
+    snap.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+  }
 }

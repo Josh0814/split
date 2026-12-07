@@ -14,6 +14,7 @@ import {
   getGroupMembers,
   addGuestMemberToGroup,
   leaveGroup,
+  updateGroupDeadline,
 } from "./services/groupService";
 import {
   addExpenseWithEqualSplit,
@@ -54,6 +55,35 @@ function formatNTD(val) {
   })}`;
 }
 
+function getDeadlineStatus(deadlineStr) {
+  if (!deadlineStr) return null;
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const target = new Date(`${deadlineStr}T00:00:00`);
+  if (Number.isNaN(target.getTime())) return null;
+
+  const diffDays = Math.round((target - today) / (1000 * 60 * 60 * 24));
+  if (diffDays < 0) {
+    return {
+      isOverdue: true,
+      days: Math.abs(diffDays),
+      label: `已逾期 ${Math.abs(diffDays)} 天（截止日 ${deadlineStr}）`,
+    };
+  }
+  if (diffDays === 0) {
+    return {
+      isOverdue: false,
+      days: 0,
+      label: `今天截止（${deadlineStr}）`,
+    };
+  }
+  return {
+    isOverdue: false,
+    days: diffDays,
+    label: `距離結清日還有 ${diffDays} 天（${deadlineStr}）`,
+  };
+}
+
 export default function App() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -76,6 +106,8 @@ export default function App() {
   const [inviteCodeInput, setInviteCodeInput] = useState("");
   const [guestNameInput, setGuestNameInput] = useState("");
   const [paymentLinkInput, setPaymentLinkInput] = useState("");
+  const [deadlineInput, setDeadlineInput] = useState("");
+  const [savingDeadline, setSavingDeadline] = useState(false);
   const [actionMsg, setActionMsg] = useState("");
   const [leavingGroup, setLeavingGroup] = useState(false);
 
@@ -84,8 +116,8 @@ export default function App() {
   const [expenseCategory, setExpenseCategory] = useState("餐飲");
   const [paidByUserId, setPaidByUserId] = useState("");
   const [selectedParticipantIds, setSelectedParticipantIds] = useState([]);
-  const [splitMode, setSplitMode] = useState("equal"); // "equal" | "exact"
-  const [customAmounts, setCustomAmounts] = useState({}); // { [userId]: "250" }
+  const [splitMode, setSplitMode] = useState("equal");
+  const [customAmounts, setCustomAmounts] = useState({});
 
   function resolveMemberKey(memberList, rawId, rawName) {
     if (rawId) {
@@ -280,6 +312,7 @@ export default function App() {
 
   async function openGroup(group, currentUser = user, targetTab = "overview") {
     setActiveGroup(group);
+    setDeadlineInput(group.settlementDeadline || "");
     setGroupSubTab(targetTab);
     setShowAddExpense(false);
     setExpenses([]);
@@ -466,6 +499,11 @@ export default function App() {
     );
     return maxVal > 0 ? maxVal : 1;
   }, [balances]);
+
+  const deadlineStatus = useMemo(
+    () => getDeadlineStatus(activeGroup?.settlementDeadline),
+    [activeGroup?.settlementDeadline]
+  );
 
   if (loading && !user) {
     return (
@@ -780,6 +818,49 @@ export default function App() {
 
             {groupSubTab === "overview" && (
               <>
+                {deadlineStatus && transfers.length > 0 && (
+                  <div
+                    className="card-surface"
+                    style={{
+                      marginBottom: "1rem",
+                      borderColor: deadlineStatus.isOverdue
+                        ? "rgba(248, 113, 113, 0.6)"
+                        : "rgba(251, 191, 36, 0.45)",
+                      backgroundColor: deadlineStatus.isOverdue
+                        ? "rgba(248, 113, 113, 0.12)"
+                        : "rgba(251, 191, 36, 0.08)",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: "0.6rem",
+                    }}
+                  >
+                    <span
+                      style={{
+                        color: deadlineStatus.isOverdue
+                          ? "#fca5a5"
+                          : "#fde68a",
+                        fontWeight: 600,
+                        fontSize: "0.92rem",
+                      }}
+                    >
+                      {deadlineStatus.isOverdue
+                        ? "⚠️ 催繳提醒："
+                        : "⏳ 結清期限："}
+                      {deadlineStatus.label}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ padding: "0.3rem 0.65rem", fontSize: "0.82rem" }}
+                      onClick={() => setGroupSubTab("settle")}
+                    >
+                      前往結算催款
+                    </button>
+                  </div>
+                )}
+
                 <div className="hero-balance-card">
                   <div>
                     <div style={{ fontSize: "0.9rem", opacity: 0.92 }}>
@@ -1386,7 +1467,31 @@ export default function App() {
             {groupSubTab === "settle" && (
               <div className="two-col-grid">
                 <div className="card-surface">
-                  <h3 style={{ marginTop: 0 }}>最佳化轉帳清單</h3>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: "0.5rem",
+                      flexWrap: "wrap",
+                      marginBottom: "0.75rem",
+                    }}
+                  >
+                    <h3 style={{ margin: 0 }}>最佳化轉帳清單</h3>
+                    {deadlineStatus && transfers.length > 0 && (
+                      <span
+                        style={{
+                          fontSize: "0.8rem",
+                          color: deadlineStatus.isOverdue
+                            ? "#f87171"
+                            : "#fbbf24",
+                        }}
+                      >
+                        {deadlineStatus.label}
+                      </span>
+                    )}
+                  </div>
+
                   {transfers.length === 0 ? (
                     <p style={{ color: "#9ca3af", margin: 0 }}>
                       目前帳目皆已打平！
@@ -1410,7 +1515,9 @@ export default function App() {
                               padding: "0.75rem",
                               borderRadius: "10px",
                               backgroundColor: "#0f1115",
-                              border: "1px solid #232730",
+                              border: deadlineStatus?.isOverdue
+                                ? "1px solid rgba(248,113,113,0.45)"
+                                : "1px solid #232730",
                             }}
                           >
                             <div
@@ -1428,6 +1535,24 @@ export default function App() {
                                 <strong style={{ color: "#fbbf24" }}>
                                   {formatNTD(t.amount)}
                                 </strong>
+                                {deadlineStatus?.isOverdue && (
+                                  <span
+                                    style={{
+                                      marginLeft: "0.45rem",
+                                      padding: "0.12rem 0.45rem",
+                                      borderRadius: "999px",
+                                      fontSize: "0.75rem",
+                                      fontWeight: 700,
+                                      backgroundColor:
+                                        "rgba(248, 113, 113, 0.2)",
+                                      color: "#f87171",
+                                      border:
+                                        "1px solid rgba(248, 113, 113, 0.45)",
+                                    }}
+                                  >
+                                    已逾期 {deadlineStatus.days} 天
+                                  </span>
+                                )}
                               </span>
                               <button
                                 type="button"
@@ -1479,43 +1604,79 @@ export default function App() {
                                 )}
                               </span>
 
-                              {recipientLink && (
-                                <div
-                                  style={{ display: "flex", gap: "0.4rem" }}
+                              <div
+                                style={{
+                                  display: "flex",
+                                  gap: "0.4rem",
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary"
+                                  style={{
+                                    padding: "0.25rem 0.55rem",
+                                    fontSize: "0.78rem",
+                                    borderColor: "rgba(251, 191, 36, 0.45)",
+                                    color: "#fbbf24",
+                                  }}
+                                  onClick={() => {
+                                    const dueNote =
+                                      activeGroup.settlementDeadline
+                                        ? `（結清期限：${activeGroup.settlementDeadline}${
+                                            deadlineStatus?.isOverdue
+                                              ? "，已逾期"
+                                              : ""
+                                          }）`
+                                        : "";
+                                    const payNote = recipientLink
+                                      ? `\n收款資訊：${recipientLink}`
+                                      : "";
+                                    const remindText = `【分帳提醒】${activeGroup.name}${dueNote}\n${t.fromUserName} 需轉帳給 ${t.toUserName}：${formatNTD(t.amount)}${payNote}`;
+                                    handleCopyText(
+                                      remindText,
+                                      "已複製完整催款提醒，可直接貼到 LINE 群組！"
+                                    );
+                                  }}
                                 >
-                                  <button
-                                    type="button"
-                                    className="btn btn-secondary"
-                                    style={{
-                                      padding: "0.25rem 0.55rem",
-                                      fontSize: "0.78rem",
-                                    }}
-                                    onClick={() =>
-                                      handleCopyText(
-                                        recipientLink,
-                                        `已複製 ${t.toUserName} 的收款資訊！`
-                                      )
-                                    }
-                                  >
-                                    複製收款資訊
-                                  </button>
-                                  {isUrl && (
-                                    <a
-                                      href={recipientLink}
-                                      target="_blank"
-                                      rel="noreferrer"
+                                  複製催款訊息
+                                </button>
+                                {recipientLink && (
+                                  <>
+                                    <button
+                                      type="button"
                                       className="btn btn-secondary"
                                       style={{
                                         padding: "0.25rem 0.55rem",
                                         fontSize: "0.78rem",
-                                        textDecoration: "none",
                                       }}
+                                      onClick={() =>
+                                        handleCopyText(
+                                          recipientLink,
+                                          `已複製 ${t.toUserName} 的收款資訊！`
+                                        )
+                                      }
                                     >
-                                      開啟連結
-                                    </a>
-                                  )}
-                                </div>
-                              )}
+                                      複製收款資訊
+                                    </button>
+                                    {isUrl && (
+                                      <a
+                                        href={recipientLink}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="btn btn-secondary"
+                                        style={{
+                                          padding: "0.25rem 0.55rem",
+                                          fontSize: "0.78rem",
+                                          textDecoration: "none",
+                                        }}
+                                      >
+                                        開啟連結
+                                      </a>
+                                    )}
+                                  </>
+                                )}
+                              </div>
                             </div>
                           </div>
                         );
@@ -1678,6 +1839,114 @@ export default function App() {
                 <p style={{ color: "#9ca3af", marginBottom: "1.25rem" }}>
                   備註說明：{activeGroup.description || "無"}
                 </p>
+
+                <div
+                  style={{
+                    paddingTop: "1rem",
+                    marginBottom: "1.25rem",
+                    borderTop: "1px solid #232730",
+                  }}
+                >
+                  <div style={{ fontWeight: 700, marginBottom: "0.35rem" }}>
+                    結清截止日期（防賴帳提醒）
+                  </div>
+                  <div
+                    style={{
+                      fontSize: "0.84rem",
+                      color: "#9ca3af",
+                      marginBottom: "0.65rem",
+                    }}
+                  >
+                    設定後，超過日期未標記還款的帳目會在總覽與結算頁顯示逾期催繳標記。
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      gap: "0.5rem",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <input
+                      type="date"
+                      className="input-dark"
+                      style={{ maxWidth: "200px" }}
+                      value={deadlineInput}
+                      onChange={(e) => setDeadlineInput(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={savingDeadline}
+                      onClick={async () => {
+                        setSavingDeadline(true);
+                        try {
+                          await updateGroupDeadline({
+                            groupId: activeGroup.id,
+                            settlementDeadline: deadlineInput,
+                          });
+                          setActiveGroup((prev) => ({
+                            ...prev,
+                            settlementDeadline: deadlineInput,
+                          }));
+                          setGroups((prev) =>
+                            prev.map((g) =>
+                              g.id === activeGroup.id
+                                ? { ...g, settlementDeadline: deadlineInput }
+                                : g
+                            )
+                          );
+                          setActionMsg(
+                            deadlineInput
+                              ? `已設定結清期限為 ${deadlineInput}`
+                              : "已清除結清期限"
+                          );
+                        } catch (err) {
+                          setActionMsg(err.message || "儲存結清期限失敗");
+                        } finally {
+                          setSavingDeadline(false);
+                        }
+                      }}
+                    >
+                      {savingDeadline ? "儲存中..." : "儲存期限"}
+                    </button>
+                    {deadlineInput && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={savingDeadline}
+                        onClick={async () => {
+                          setSavingDeadline(true);
+                          try {
+                            await updateGroupDeadline({
+                              groupId: activeGroup.id,
+                              settlementDeadline: "",
+                            });
+                            setDeadlineInput("");
+                            setActiveGroup((prev) => ({
+                              ...prev,
+                              settlementDeadline: "",
+                            }));
+                            setGroups((prev) =>
+                              prev.map((g) =>
+                                g.id === activeGroup.id
+                                  ? { ...g, settlementDeadline: "" }
+                                  : g
+                              )
+                            );
+                            setActionMsg("已清除結清期限");
+                          } catch (err) {
+                            setActionMsg(err.message || "清除期限失敗");
+                          } finally {
+                            setSavingDeadline(false);
+                          }
+                        }}
+                      >
+                        清除
+                      </button>
+                    )}
+                  </div>
+                </div>
 
                 <div
                   style={{
