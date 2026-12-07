@@ -1,91 +1,303 @@
 import liff from "@line/liff";
-import { doc, getDoc, setDoc, serverTimestamp } from "firebase/firestore";
+import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
 import { db } from "./firebase";
 
-const LIFF_ID = "2012904886-5CessCqh";
+const LIFF_ID = import.meta.env.VITE_LIFF_ID;
 
-let initialized = false;
-
-async function ensureLiffInit() {
-  if (!initialized) {
-    await liff.init({ liffId: LIFF_ID });
-    initialized = true;
+function getGuestUser() {
+  let guestId = sessionStorage.getItem("guest_user_id");
+  if (!guestId) {
+    guestId = `guest_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    sessionStorage.setItem("guest_user_id", guestId);
   }
+  return {
+    userId: guestId,
+    displayName: "測試訪客",
+    pictureUrl: "",
+    isGuest: true,
+    paymentLink: "",
+  };
 }
 
 export async function initLiffAndGetUser() {
-  await ensureLiffInit();
+  if (!LIFF_ID) {
+    return getGuestUser();
+  }
 
-  // 尚未登入時不自動跳轉，回傳 null 讓畫面停留在自訂的 LoginPage
+  await liff.init({ liffId: LIFF_ID });
+
   if (!liff.isLoggedIn()) {
     return null;
   }
 
-  // 取得 LINE 使用者基本資料
   const profile = await liff.getProfile();
   const userRef = doc(db, "users", profile.userId);
-  const userSnap = await getDoc(userRef);
+  const snap = await getDoc(userRef);
+  const existingData = snap.exists() ? snap.data() : {};
 
-  const userData = {
+  const userPayload = {
     userId: profile.userId,
-    displayName: profile.displayName,
+    displayName: profile.displayName || "LINE 使用者",
     pictureUrl: profile.pictureUrl || "",
-    statusMessage: profile.statusMessage || "",
     updatedAt: serverTimestamp(),
   };
 
-  if (!userSnap.exists()) {
-    await setDoc(userRef, {
-      ...userData,
-      paymentLink: "",
-      createdAt: serverTimestamp(),
-    });
-  } else {
-    await setDoc(userRef, userData, { merge: true });
+  if (!snap.exists()) {
+    userPayload.createdAt = serverTimestamp();
+    userPayload.paymentLink = "";
   }
 
-  const finalSnap = await getDoc(userRef);
-  return finalSnap.data();
+  await setDoc(userRef, userPayload, { merge: true });
+
+  return {
+    userId: profile.userId,
+    displayName: userPayload.displayName,
+    pictureUrl: userPayload.pictureUrl,
+    isGuest: false,
+    paymentLink: existingData.paymentLink || "",
+  };
 }
 
-// 只有在使用者點擊「使用 LINE 帳號登入」時才執行跳轉
 export async function loginWithLiff() {
-  await ensureLiffInit();
+  if (!LIFF_ID) {
+    return getGuestUser();
+  }
   if (!liff.isLoggedIn()) {
-    liff.login();
+    liff.login({ redirectUri: window.location.href });
   }
+  return null;
 }
 
-export function logoutLiff() {
-  if (liff.isLoggedIn()) {
+export async function logoutLiff() {
+  sessionStorage.removeItem("guest_user_id");
+  if (LIFF_ID && liff.isLoggedIn()) {
     liff.logout();
-    window.location.reload();
   }
 }
 
-// 分享群組邀請：支援 LINE shareTargetPicker，否則複製邀請文字到剪貼簿
+export function buildInviteUrl(inviteCode) {
+  const cleanCode = encodeURIComponent(String(inviteCode || "").trim().toUpperCase());
+  const baseUrl = LIFF_ID
+    ? `https://liff.line.me/${LIFF_ID}`
+    : `${window.location.origin}${window.location.pathname}`;
+  return `${baseUrl}?invite=${cleanCode}`;
+}
+
 export async function shareGroupInvite({ groupName, inviteCode }) {
-  await ensureLiffInit();
+  const inviteUrl = buildInviteUrl(inviteCode);
+  const shareText = `邀請你加入「${groupName}」分帳群組！邀請碼：${inviteCode}\n${inviteUrl}`;
 
-  const baseUrl = `${window.location.origin}${window.location.pathname}`;
-  const inviteUrl = `${baseUrl}?invite=${encodeURIComponent(inviteCode)}`;
-  const shareText = `邀請你加入「${groupName}」一起記帳分帳！\n邀請碼：${inviteCode}\n加入連結：${inviteUrl}`;
-
-  if (liff.isInClient() && liff.isApiAvailable("shareTargetPicker")) {
+  if (
+    LIFF_ID &&
+    typeof liff !== "undefined" &&
+    liff.isInClient() &&
+    liff.isApiAvailable("shareTargetPicker")
+  ) {
     const res = await liff.shareTargetPicker([
       {
-        type: "text",
-        text: shareText,
+        type: "flex",
+        altText: `邀請你加入「${groupName}」分帳群組（邀請碼：${inviteCode}）`,
+        contents: {
+          type: "bubble",
+          header: {
+            type: "box",
+            layout: "vertical",
+            backgroundColor: "#1f2937",
+            contents: [
+              {
+                type: "text",
+                text: "分帳小幫手群組邀請",
+                color: "#ffffff",
+                weight: "bold",
+                size: "md",
+              },
+            ],
+          },
+          body: {
+            type: "box",
+            layout: "vertical",
+            spacing: "sm",
+            contents: [
+              {
+                type: "text",
+                text: groupName,
+                weight: "bold",
+                size: "lg",
+              },
+              {
+                type: "text",
+                text: `邀請碼：${inviteCode}`,
+                size: "sm",
+                color: "#6b7280",
+              },
+            ],
+          },
+          footer: {
+            type: "box",
+            layout: "vertical",
+            contents: [
+              {
+                type: "button",
+                style: "primary",
+                color: "#10b981",
+                action: {
+                  type: "uri",
+                  label: "立即加入群組",
+                  uri: inviteUrl,
+                },
+              },
+            ],
+          },
+        },
       },
     ]);
-    if (res) {
-      return { sharedViaLine: true, inviteUrl };
+
+    if (!res) {
+      return { cancelled: true };
     }
-    return { cancelled: true, inviteUrl };
+    return { sharedViaLine: true };
   }
 
   if (navigator.clipboard?.writeText) {
     await navigator.clipboard.writeText(shareText);
   }
-  return { sharedViaLine: false, inviteUrl };
+  return { sharedViaLine: false };
+}
+
+/**
+ * 透過 LINE shareTargetPicker 發送催繳提醒卡片（不支援時自動改為複製文字）
+ */
+export async function sendPaymentReminderViaLine({
+  groupName,
+  fromUserName,
+  toUserName,
+  amountText,
+  deadline,
+  daysLeft,
+  paymentLink,
+}) {
+  const statusText =
+    daysLeft < 0
+      ? `已逾期 ${Math.abs(daysLeft)} 天（截止日：${deadline}）`
+      : daysLeft === 0
+      ? `今天就是結清日（${deadline}）`
+      : daysLeft === 1
+      ? `明天就是結清日（${deadline}）`
+      : `結清截止日：${deadline}`;
+
+  const fallbackText = [
+    `【分帳催繳通知】${groupName}`,
+    `⏰ ${statusText}`,
+    `💸 ${fromUserName} 需轉帳給 ${toUserName}：${amountText}`,
+    paymentLink ? `🔗 收款資訊：${paymentLink}` : "",
+    `👉 開啟分帳小幫手：${window.location.origin}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  if (
+    typeof liff !== "undefined" &&
+    liff.isInClient() &&
+    liff.isApiAvailable("shareTargetPicker")
+  ) {
+    const res = await liff.shareTargetPicker([
+      {
+        type: "flex",
+        altText: `【分帳催繳】${groupName}：${fromUserName} 需轉帳 ${amountText} 給 ${toUserName}`,
+        contents: {
+          type: "bubble",
+          header: {
+            type: "box",
+            layout: "vertical",
+            backgroundColor: daysLeft <= 1 ? "#f0542c" : "#1f2937",
+            contents: [
+              {
+                type: "text",
+                text: daysLeft === 1 ? "⏰ 明日結清提醒" : "💸 分帳催繳通知",
+                color: "#ffffff",
+                weight: "bold",
+                size: "md",
+              },
+            ],
+          },
+          body: {
+            type: "box",
+            layout: "vertical",
+            spacing: "sm",
+            contents: [
+              {
+                type: "text",
+                text: groupName,
+                weight: "bold",
+                size: "lg",
+              },
+              {
+                type: "text",
+                text: statusText,
+                size: "xs",
+                color: "#ef4444",
+                wrap: true,
+              },
+              {
+                type: "separator",
+                margin: "md",
+              },
+              {
+                type: "text",
+                text: `${fromUserName} → ${toUserName}`,
+                size: "md",
+                weight: "bold",
+                margin: "md",
+              },
+              {
+                type: "text",
+                text: amountText,
+                size: "xl",
+                weight: "bold",
+                color: "#10b981",
+              },
+              ...(paymentLink
+                ? [
+                    {
+                      type: "text",
+                      text: `收款資訊：${paymentLink}`,
+                      size: "xs",
+                      color: "#6b7280",
+                      wrap: true,
+                      margin: "sm",
+                    },
+                  ]
+                : []),
+            ],
+          },
+          footer: {
+            type: "box",
+            layout: "vertical",
+            contents: [
+              {
+                type: "button",
+                style: "primary",
+                color: "#f0542c",
+                action: {
+                  type: "uri",
+                  label: "前往分帳小幫手結算",
+                  uri: window.location.origin,
+                },
+              },
+            ],
+          },
+        },
+      },
+    ]);
+
+    if (!res) {
+      return { cancelled: true };
+    }
+    return { sharedViaLine: true };
+  }
+
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(fallbackText);
+  }
+  return { sharedViaLine: false };
 }

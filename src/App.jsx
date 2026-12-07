@@ -6,6 +6,7 @@ import {
   loginWithLiff,
   logoutLiff,
   shareGroupInvite,
+  sendPaymentReminderViaLine,
 } from "./liff";
 import {
   createGroup,
@@ -66,6 +67,7 @@ function getDeadlineStatus(deadlineStr) {
   if (diffDays < 0) {
     return {
       isOverdue: true,
+      isTomorrow: false,
       days: Math.abs(diffDays),
       label: `已逾期 ${Math.abs(diffDays)} 天（截止日 ${deadlineStr}）`,
     };
@@ -73,12 +75,22 @@ function getDeadlineStatus(deadlineStr) {
   if (diffDays === 0) {
     return {
       isOverdue: false,
+      isTomorrow: false,
       days: 0,
-      label: `今天截止（${deadlineStr}）`,
+      label: `今天就是結清日（${deadlineStr}）`,
+    };
+  }
+  if (diffDays === 1) {
+    return {
+      isOverdue: false,
+      isTomorrow: true,
+      days: 1,
+      label: `明天就是結清日！（截止日 ${deadlineStr}）`,
     };
   }
   return {
     isOverdue: false,
+    isTomorrow: false,
     days: diffDays,
     label: `距離結清日還有 ${diffDays} 天（${deadlineStr}）`,
   };
@@ -847,6 +859,8 @@ export default function App() {
                     >
                       {deadlineStatus.isOverdue
                         ? "⚠️ 催繳提醒："
+                        : deadlineStatus.isTomorrow
+                        ? "⏰ 明日結清提醒："
                         : "⏳ 結清期限："}
                       {deadlineStatus.label}
                     </span>
@@ -1553,6 +1567,24 @@ export default function App() {
                                     已逾期 {deadlineStatus.days} 天
                                   </span>
                                 )}
+                                {deadlineStatus?.isTomorrow && (
+                                  <span
+                                    style={{
+                                      marginLeft: "0.45rem",
+                                      padding: "0.12rem 0.45rem",
+                                      borderRadius: "999px",
+                                      fontSize: "0.75rem",
+                                      fontWeight: 700,
+                                      backgroundColor:
+                                        "rgba(251, 191, 36, 0.2)",
+                                      color: "#fbbf24",
+                                      border:
+                                        "1px solid rgba(251, 191, 36, 0.45)",
+                                    }}
+                                  >
+                                    明日到期
+                                  </span>
+                                )}
                               </span>
                               <button
                                 type="button"
@@ -1613,6 +1645,52 @@ export default function App() {
                               >
                                 <button
                                   type="button"
+                                  className="btn btn-primary"
+                                  style={{
+                                    padding: "0.25rem 0.6rem",
+                                    fontSize: "0.78rem",
+                                  }}
+                                  onClick={async () => {
+                                    try {
+                                      const daysLeft = deadlineStatus
+                                        ? deadlineStatus.isOverdue
+                                          ? -deadlineStatus.days
+                                          : deadlineStatus.days
+                                        : 99;
+                                      const result =
+                                        await sendPaymentReminderViaLine({
+                                          groupName: activeGroup.name,
+                                          fromUserName: t.fromUserName,
+                                          toUserName: t.toUserName,
+                                          amountText: formatNTD(t.amount),
+                                          deadline:
+                                            activeGroup.settlementDeadline ||
+                                            "未設定",
+                                          daysLeft,
+                                          paymentLink: recipientLink,
+                                        });
+                                      if (result.cancelled) {
+                                        setActionMsg("已取消傳送催繳通知");
+                                      } else if (result.sharedViaLine) {
+                                        setActionMsg(
+                                          `已透過 LINE 送出給 ${t.fromUserName} 的催繳通知！`
+                                        );
+                                      } else {
+                                        setActionMsg(
+                                          "目前非 LINE 內建瀏覽器，已為你複製催繳通知文字！"
+                                        );
+                                      }
+                                    } catch (err) {
+                                      setActionMsg(
+                                        err.message || "發送催繳通知失敗"
+                                      );
+                                    }
+                                  }}
+                                >
+                                  LINE 傳送催繳
+                                </button>
+                                <button
+                                  type="button"
                                   className="btn btn-secondary"
                                   style={{
                                     padding: "0.25rem 0.55rem",
@@ -1626,6 +1704,8 @@ export default function App() {
                                         ? `（結清期限：${activeGroup.settlementDeadline}${
                                             deadlineStatus?.isOverdue
                                               ? "，已逾期"
+                                              : deadlineStatus?.isTomorrow
+                                              ? "，明天到期"
                                               : ""
                                           }）`
                                         : "";
@@ -1857,7 +1937,7 @@ export default function App() {
                       marginBottom: "0.65rem",
                     }}
                   >
-                    設定後，超過日期未標記還款的帳目會在總覽與結算頁顯示逾期催繳標記。
+                    設定後，結清日前一天（或逾期未還款）會在總覽與結算頁顯示提醒標記。
                   </div>
                   <div
                     style={{
