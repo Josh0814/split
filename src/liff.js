@@ -19,9 +19,41 @@ function getGuestUser() {
   };
 }
 
+/**
+ * 若使用者在 LINE App 內點開一般 Vercel 網址，自動導向 liff.line.me 入口，
+ * 確保 liff.isInClient() 與 shareTargetPicker 都能正常啟用。
+ */
+function redirectToLiffIfNeeded() {
+  if (!LIFF_ID || typeof window === "undefined") return false;
+
+  const ua = navigator.userAgent || "";
+  const isLineInAppBrowser = /\bLine\//i.test(ua);
+  if (!isLineInAppBrowser) return false;
+
+  const url = new URL(window.location.href);
+  const hasLiffParams =
+    url.searchParams.has("liff.state") ||
+    url.searchParams.has("code") ||
+    url.searchParams.has("state");
+
+  // 已帶 LIFF 參數或剛導轉過一次就不再重複跳轉，避免迴圈
+  if (hasLiffParams || sessionStorage.getItem("liff_redirected") === "1") {
+    return false;
+  }
+
+  sessionStorage.setItem("liff_redirected", "1");
+  const targetUrl = `https://liff.line.me/${LIFF_ID}${url.search}${url.hash}`;
+  window.location.replace(targetUrl);
+  return true;
+}
+
 export async function initLiffAndGetUser() {
   if (!LIFF_ID) {
     return getGuestUser();
+  }
+
+  if (redirectToLiffIfNeeded()) {
+    return new Promise(() => {});
   }
 
   await liff.init({ liffId: LIFF_ID });
@@ -70,6 +102,7 @@ export async function loginWithLiff() {
 
 export async function logoutLiff() {
   sessionStorage.removeItem("guest_user_id");
+  sessionStorage.removeItem("liff_redirected");
   if (LIFF_ID && liff.isLoggedIn()) {
     liff.logout();
   }
@@ -185,6 +218,9 @@ export async function sendPaymentReminderViaLine({
   const safeTo = String(toUserName || "收款人").trim();
   const safeAmount = String(amountText || "NT$ 0").trim();
   const safeLink = String(paymentLink || "").trim();
+  const liffEntryUrl = LIFF_ID
+    ? `https://liff.line.me/${LIFF_ID}`
+    : window.location.origin;
 
   const statusText =
     daysLeft < 0
@@ -202,7 +238,7 @@ export async function sendPaymentReminderViaLine({
     `⏰ ${statusText}`,
     `💸 ${safeFrom} 需轉帳給 ${safeTo}：${safeAmount}`,
     safeLink ? `🔗 收款資訊：${safeLink}` : "",
-    `👉 開啟分帳小幫手：${window.location.origin}`,
+    `👉 開啟分帳小幫手：${liffEntryUrl}`,
   ]
     .filter(Boolean)
     .join("\n");
@@ -300,7 +336,7 @@ export async function sendPaymentReminderViaLine({
                 action: {
                   type: "uri",
                   label: "前往分帳小幫手結算",
-                  uri: window.location.origin,
+                  uri: liffEntryUrl,
                 },
               },
             ],
