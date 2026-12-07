@@ -76,7 +76,9 @@ export async function logoutLiff() {
 }
 
 export function buildInviteUrl(inviteCode) {
-  const cleanCode = encodeURIComponent(String(inviteCode || "").trim().toUpperCase());
+  const cleanCode = encodeURIComponent(
+    String(inviteCode || "").trim().toUpperCase()
+  );
   const baseUrl = LIFF_ID
     ? `https://liff.line.me/${LIFF_ID}`
     : `${window.location.origin}${window.location.pathname}`;
@@ -93,6 +95,7 @@ export async function shareGroupInvite({ groupName, inviteCode }) {
     liff.isInClient() &&
     liff.isApiAvailable("shareTargetPicker")
   ) {
+    await liff.ready;
     const res = await liff.shareTargetPicker([
       {
         type: "flex",
@@ -120,9 +123,10 @@ export async function shareGroupInvite({ groupName, inviteCode }) {
             contents: [
               {
                 type: "text",
-                text: groupName,
+                text: String(groupName || "分帳群組"),
                 weight: "bold",
                 size: "lg",
+                wrap: true,
               },
               {
                 type: "text",
@@ -176,34 +180,93 @@ export async function sendPaymentReminderViaLine({
   daysLeft,
   paymentLink,
 }) {
+  const safeGroupName = String(groupName || "分帳群組").trim();
+  const safeFrom = String(fromUserName || "成員").trim();
+  const safeTo = String(toUserName || "收款人").trim();
+  const safeAmount = String(amountText || "NT$ 0").trim();
+  const safeLink = String(paymentLink || "").trim();
+
   const statusText =
     daysLeft < 0
-      ? `已逾期 ${Math.abs(daysLeft)} 天（截止日：${deadline}）`
+      ? `已逾期 ${Math.abs(daysLeft)} 天（截止日：${deadline || "未設定"}）`
       : daysLeft === 0
-      ? `今天就是結清日（${deadline}）`
+      ? `今天就是結清日（${deadline || "未設定"}）`
       : daysLeft === 1
-      ? `明天就是結清日（${deadline}）`
-      : `結清截止日：${deadline}`;
+      ? `明天就是結清日（${deadline || "未設定"}）`
+      : deadline
+      ? `結清截止日：${deadline}`
+      : "結清提醒";
 
   const fallbackText = [
-    `【分帳催繳通知】${groupName}`,
+    `【分帳催繳通知】${safeGroupName}`,
     `⏰ ${statusText}`,
-    `💸 ${fromUserName} 需轉帳給 ${toUserName}：${amountText}`,
-    paymentLink ? `🔗 收款資訊：${paymentLink}` : "",
+    `💸 ${safeFrom} 需轉帳給 ${safeTo}：${safeAmount}`,
+    safeLink ? `🔗 收款資訊：${safeLink}` : "",
     `👉 開啟分帳小幫手：${window.location.origin}`,
   ]
     .filter(Boolean)
     .join("\n");
 
-  if (
-    typeof liff !== "undefined" &&
-    liff.isInClient() &&
-    liff.isApiAvailable("shareTargetPicker")
-  ) {
+  if (typeof liff !== "undefined" && liff.isInClient()) {
+    await liff.ready;
+
+    if (!liff.isApiAvailable("shareTargetPicker")) {
+      throw new Error(
+        "此 LIFF 尚未啟用 shareTargetPicker，請到 LINE Developers Console 開啟後再試。"
+      );
+    }
+
+    const bodyContents = [
+      {
+        type: "text",
+        text: safeGroupName,
+        weight: "bold",
+        size: "lg",
+        wrap: true,
+      },
+      {
+        type: "text",
+        text: statusText,
+        size: "xs",
+        color: "#ef4444",
+        wrap: true,
+      },
+      {
+        type: "separator",
+        margin: "md",
+      },
+      {
+        type: "text",
+        text: `${safeFrom} → ${safeTo}`,
+        size: "md",
+        weight: "bold",
+        margin: "md",
+        wrap: true,
+      },
+      {
+        type: "text",
+        text: safeAmount,
+        size: "xl",
+        weight: "bold",
+        color: "#10b981",
+      },
+    ];
+
+    if (safeLink) {
+      bodyContents.push({
+        type: "text",
+        text: `收款資訊：${safeLink}`,
+        size: "xs",
+        color: "#6b7280",
+        wrap: true,
+        margin: "sm",
+      });
+    }
+
     const res = await liff.shareTargetPicker([
       {
         type: "flex",
-        altText: `【分帳催繳】${groupName}：${fromUserName} 需轉帳 ${amountText} 給 ${toUserName}`,
+        altText: `【分帳催繳】${safeGroupName}：${safeFrom} 需轉帳 ${safeAmount} 給 ${safeTo}`,
         contents: {
           type: "bubble",
           header: {
@@ -224,51 +287,7 @@ export async function sendPaymentReminderViaLine({
             type: "box",
             layout: "vertical",
             spacing: "sm",
-            contents: [
-              {
-                type: "text",
-                text: groupName,
-                weight: "bold",
-                size: "lg",
-              },
-              {
-                type: "text",
-                text: statusText,
-                size: "xs",
-                color: "#ef4444",
-                wrap: true,
-              },
-              {
-                type: "separator",
-                margin: "md",
-              },
-              {
-                type: "text",
-                text: `${fromUserName} → ${toUserName}`,
-                size: "md",
-                weight: "bold",
-                margin: "md",
-              },
-              {
-                type: "text",
-                text: amountText,
-                size: "xl",
-                weight: "bold",
-                color: "#10b981",
-              },
-              ...(paymentLink
-                ? [
-                    {
-                      type: "text",
-                      text: `收款資訊：${paymentLink}`,
-                      size: "xs",
-                      color: "#6b7280",
-                      wrap: true,
-                      margin: "sm",
-                    },
-                  ]
-                : []),
-            ],
+            contents: bodyContents,
           },
           footer: {
             type: "box",
