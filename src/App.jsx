@@ -31,6 +31,7 @@ import {
   calculateSuggestedTransfers,
 } from "./services/settlementService";
 import LoginPage from "./pages/LoginPage";
+import GroupInviteQrCode from "./components/GroupInviteQrCode";
 import "./App.css";
 
 const COVER_PALETTES = [
@@ -1841,6 +1842,15 @@ export default function App() {
                   >
                     分享到 LINE / 複製邀請連結
                   </button>
+
+                  <GroupInviteQrCode
+                    group={activeGroup}
+                    onInviteSuccess={(result) => {
+                      if (result?.sharedViaLine) {
+                        setActionMsg("已透過 LINE 分享群組邀請卡片！");
+                      }
+                    }}
+                  />
                 </div>
 
                 <div className="card-surface">
@@ -2236,3 +2246,4 @@ export default function App() {
     </div>
   );
 }
+
