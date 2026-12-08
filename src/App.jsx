@@ -31,6 +31,11 @@ import {
   getGroupSettlements,
   calculateSuggestedTransfers,
 } from "./services/settlementService";
+import {
+  SUPPORTED_CURRENCIES,
+  fetchRatesToTwd,
+  formatForeignAmount,
+} from "./services/currencyService";
 import LoginPage from "./pages/LoginPage";
 import GroupInviteQrCode from "./components/GroupInviteQrCode";
 import "./App.css";
@@ -128,10 +133,35 @@ export default function App() {
   const [expenseTitle, setExpenseTitle] = useState("");
   const [expenseAmount, setExpenseAmount] = useState("");
   const [expenseCategory, setExpenseCategory] = useState("餐飲");
+  const [expenseCurrency, setExpenseCurrency] = useState("TWD");
+  const [exchangeRateInput, setExchangeRateInput] = useState("1");
+  const [rateTable, setRateTable] = useState(() =>
+    Object.fromEntries(SUPPORTED_CURRENCIES.map((c) => [c.code, c.defaultRate]))
+  );
+  const [rateMeta, setRateMeta] = useState({ isLive: false, updatedAt: "" });
   const [paidByUserId, setPaidByUserId] = useState("");
   const [selectedParticipantIds, setSelectedParticipantIds] = useState([]);
   const [splitMode, setSplitMode] = useState("equal");
   const [customAmounts, setCustomAmounts] = useState({});
+
+  async function refreshExchangeRates(selectedCode = expenseCurrency) {
+    const res = await fetchRatesToTwd();
+    setRateTable(res.rates);
+    setRateMeta({ isLive: res.isLive, updatedAt: res.updatedAt });
+    if (selectedCode && res.rates[selectedCode]) {
+      setExchangeRateInput(String(res.rates[selectedCode]));
+    }
+  }
+
+  function handleCurrencyChange(nextCode) {
+    setExpenseCurrency(nextCode);
+    if (nextCode === "TWD") {
+      setExchangeRateInput("1");
+    } else {
+      const rate = rateTable[nextCode] || 1;
+      setExchangeRateInput(String(rate));
+    }
+  }
 
   function resolveMemberKey(memberList, rawId, rawName) {
     if (rawId) {
@@ -420,6 +450,7 @@ export default function App() {
   }
 
   useEffect(() => {
+    refreshExchangeRates("TWD");
     (async () => {
       setLoading(true);
       try {
@@ -518,6 +549,12 @@ export default function App() {
     () => getDeadlineStatus(activeGroup?.settlementDeadline),
     [activeGroup?.settlementDeadline]
   );
+
+  const effectiveRate = useMemo(() => {
+    if (expenseCurrency === "TWD") return 1;
+    const r = Number(exchangeRateInput);
+    return Number.isFinite(r) && r > 0 ? r : 0;
+  }, [expenseCurrency, exchangeRateInput]);
 
   if (loading && !user) {
     return (
@@ -1109,6 +1146,10 @@ export default function App() {
                     onSubmit={async (e) => {
                       e.preventDefault();
                       if (!expenseTitle.trim()) return;
+                      if (expenseCurrency !== "TWD" && effectiveRate <= 0) {
+                        setActionMsg("請輸入有效的匯率");
+                        return;
+                      }
 
                       const payer =
                         members.find((m) => m.userId === paidByUserId) || {
@@ -1123,54 +1164,95 @@ export default function App() {
                             setActionMsg("請至少勾選一位參與分攤的成員");
                             return;
                           }
+                          const rawForeignTotal = toSafeNumber(expenseAmount);
+                          const convertedTwdTotal = Number(
+                            (rawForeignTotal * effectiveRate).toFixed(2)
+                          );
+                          if (convertedTwdTotal <= 0) {
+                            setActionMsg("換算後台幣金額必須大於 0");
+                            return;
+                          }
+
+                          const foreignSuffix =
+                            expenseCurrency !== "TWD"
+                              ? ` (${formatForeignAmount(
+                                  expenseCurrency,
+                                  rawForeignTotal
+                                )})`
+                              : "";
+
                           const parts = members.filter((m) =>
                             selectedParticipantIds.includes(m.userId)
                           );
                           await addExpenseWithEqualSplit({
                             groupId: activeGroup.id,
-                            title: `[${expenseCategory}] ${expenseTitle.trim()}`,
-                            amount: toSafeNumber(expenseAmount),
+                            title: `[${expenseCategory}] ${expenseTitle.trim()}${foreignSuffix}`,
+                            amount: convertedTwdTotal,
                             payer,
                             participants: parts,
                           });
                         } else {
-                          const customList = members.map((m) => ({
+                          const rawCustomList = members.map((m) => ({
                             userId: m.userId,
                             displayName: m.displayName,
-                            amount: toSafeNumber(customAmounts[m.userId]),
+                            rawAmount: toSafeNumber(customAmounts[m.userId]),
                           }));
-                          const sumCustom = Number(
-                            customList
-                              .reduce((acc, item) => acc + item.amount, 0)
+                          const rawSum = Number(
+                            rawCustomList
+                              .reduce((acc, item) => acc + item.rawAmount, 0)
                               .toFixed(2)
                           );
-                          const finalTotal = expenseAmount
+                          const rawFinalTotal = expenseAmount
                             ? toSafeNumber(expenseAmount)
-                            : sumCustom;
+                            : rawSum;
 
-                          if (finalTotal <= 0) {
+                          if (rawFinalTotal <= 0) {
                             setActionMsg("請輸入各成員的消費金額");
                             return;
                           }
-                          if (Math.abs(sumCustom - finalTotal) > 0.01) {
+                          if (Math.abs(rawSum - rawFinalTotal) > 0.01) {
                             setActionMsg(
-                              `各別金額加總（${formatNTD(
-                                sumCustom
-                              )}）與總金額（${formatNTD(
-                                finalTotal
-                              )}）差了 ${formatNTD(
-                                Math.abs(finalTotal - sumCustom)
+                              `各別金額加總（${formatForeignAmount(
+                                expenseCurrency,
+                                rawSum
+                              )}）與總金額（${formatForeignAmount(
+                                expenseCurrency,
+                                rawFinalTotal
+                              )}）差了 ${formatForeignAmount(
+                                expenseCurrency,
+                                Math.abs(rawFinalTotal - rawSum)
                               )}`
                             );
                             return;
                           }
 
+                          const customListTwd = rawCustomList.map((item) => ({
+                            userId: item.userId,
+                            displayName: item.displayName,
+                            amount: Number(
+                              (item.rawAmount * effectiveRate).toFixed(2)
+                            ),
+                          }));
+                          const finalTotalTwd = Number(
+                            customListTwd
+                              .reduce((acc, item) => acc + item.amount, 0)
+                              .toFixed(2)
+                          );
+
+                          const foreignSuffix =
+                            expenseCurrency !== "TWD"
+                              ? ` (${formatForeignAmount(
+                                  expenseCurrency,
+                                  rawFinalTotal
+                                )})`
+                              : "";
+
                           await addExpenseWithCustomSplit({
                             groupId: activeGroup.id,
-                            title: `[${expenseCategory}] ${expenseTitle.trim()}`,
-                            amount: finalTotal,
+                            title: `[${expenseCategory}] ${expenseTitle.trim()}${foreignSuffix}`,
+                            amount: finalTotalTwd,
                             payer,
-                            customSplits: customList,
+                            customSplits: customListTwd,
                           });
                         }
 
@@ -1206,18 +1288,111 @@ export default function App() {
                       />
                       <input
                         type="number"
-                        min="1"
+                        min="0.01"
                         step="any"
                         className="input-dark"
                         placeholder={
                           splitMode === "exact"
-                            ? "總金額（可留空自動加總）"
-                            : "總金額"
+                            ? `總金額 (${expenseCurrency}，可留空)`
+                            : `總金額 (${expenseCurrency})`
                         }
                         value={expenseAmount}
                         onChange={(e) => setExpenseAmount(e.target.value)}
                         required={splitMode === "equal"}
                       />
+                    </div>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: "0.5rem",
+                        marginBottom: "0.8rem",
+                        padding: "0.65rem 0.75rem",
+                        borderRadius: "10px",
+                        backgroundColor: "#0f1115",
+                        border: "1px solid #232730",
+                      }}
+                    >
+                      <span style={{ fontSize: "0.85rem", color: "#9ca3af" }}>
+                        消費幣別：
+                      </span>
+                      <select
+                        className="select-dark"
+                        style={{ width: "auto", minWidth: "155px" }}
+                        value={expenseCurrency}
+                        onChange={(e) => handleCurrencyChange(e.target.value)}
+                      >
+                        {SUPPORTED_CURRENCIES.map((cur) => (
+                          <option key={cur.code} value={cur.code}>
+                            {cur.name}
+                          </option>
+                        ))}
+                      </select>
+
+                      {expenseCurrency !== "TWD" && (
+                        <>
+                          <span
+                            style={{ fontSize: "0.84rem", color: "#9ca3af" }}
+                          >
+                            1 {expenseCurrency} =
+                          </span>
+                          <input
+                            type="number"
+                            min="0.000001"
+                            step="any"
+                            className="input-dark"
+                            style={{ maxWidth: "110px", textAlign: "right" }}
+                            value={exchangeRateInput}
+                            onChange={(e) =>
+                              setExchangeRateInput(e.target.value)
+                            }
+                          />
+                          <span
+                            style={{ fontSize: "0.84rem", color: "#9ca3af" }}
+                          >
+                            TWD
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            style={{
+                              padding: "0.28rem 0.6rem",
+                              fontSize: "0.78rem",
+                            }}
+                            onClick={() =>
+                              refreshExchangeRates(expenseCurrency)
+                            }
+                          >
+                            更新匯率
+                          </button>
+                        </>
+                      )}
+
+                      {expenseCurrency !== "TWD" && (
+                        <div
+                          style={{
+                            width: "100%",
+                            fontSize: "0.83rem",
+                            color: "#6ee7b7",
+                            marginTop: "0.15rem",
+                          }}
+                        >
+                          {toSafeNumber(expenseAmount) > 0
+                            ? `折合台幣：${formatNTD(
+                                Number(
+                                  (
+                                    toSafeNumber(expenseAmount) * effectiveRate
+                                  ).toFixed(2)
+                                )
+                              )}（結算將自動以台幣計算）`
+                            : `請輸入 ${expenseCurrency} 金額，系統將自動換算成台幣記帳`}
+                          {rateMeta.isLive && rateMeta.updatedAt
+                            ? ` ・ 即時匯率更新於 ${rateMeta.updatedAt}`
+                            : ""}
+                        </div>
+                      )}
                     </div>
 
                     <div
@@ -1341,36 +1516,61 @@ export default function App() {
                           border: "1px solid #232730",
                         }}
                       >
-                        {members.map((m) => (
-                          <div
-                            key={m.userId}
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                              gap: "0.75rem",
-                            }}
-                          >
-                            <span style={{ fontSize: "0.9rem" }}>
-                              {m.displayName}
-                            </span>
-                            <input
-                              type="number"
-                              min="0"
-                              step="any"
-                              className="input-dark"
-                              style={{ maxWidth: "150px", textAlign: "right" }}
-                              placeholder="0"
-                              value={customAmounts[m.userId] ?? ""}
-                              onChange={(e) =>
-                                setCustomAmounts((prev) => ({
-                                  ...prev,
-                                  [m.userId]: e.target.value,
-                                }))
-                              }
-                            />
-                          </div>
-                        ))}
+                        {members.map((m) => {
+                          const rawMemberVal = toSafeNumber(
+                            customAmounts[m.userId]
+                          );
+                          return (
+                            <div
+                              key={m.userId}
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                gap: "0.75rem",
+                              }}
+                            >
+                              <span style={{ fontSize: "0.9rem" }}>
+                                {m.displayName}
+                                {expenseCurrency !== "TWD" &&
+                                  rawMemberVal > 0 && (
+                                    <span
+                                      style={{
+                                        marginLeft: "0.45rem",
+                                        fontSize: "0.8rem",
+                                        color: "#9ca3af",
+                                      }}
+                                    >
+                                      (≈{" "}
+                                      {formatNTD(
+                                        Number(
+                                          (
+                                            rawMemberVal * effectiveRate
+                                          ).toFixed(2)
+                                        )
+                                      )}
+                                      )
+                                    </span>
+                                  )}
+                              </span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="any"
+                                className="input-dark"
+                                style={{ maxWidth: "150px", textAlign: "right" }}
+                                placeholder={`0 (${expenseCurrency})`}
+                                value={customAmounts[m.userId] ?? ""}
+                                onChange={(e) =>
+                                  setCustomAmounts((prev) => ({
+                                    ...prev,
+                                    [m.userId]: e.target.value,
+                                  }))
+                                }
+                              />
+                            </div>
+                          );
+                        })}
 
                         {(() => {
                           const enteredSum = Number(
@@ -1386,6 +1586,9 @@ export default function App() {
                           const diff = Number(
                             (targetTotal - enteredSum).toFixed(2)
                           );
+                          const enteredTwdSum = Number(
+                            (enteredSum * effectiveRate).toFixed(2)
+                          );
 
                           return (
                             <div
@@ -1393,13 +1596,24 @@ export default function App() {
                                 display: "flex",
                                 justifyContent: "space-between",
                                 alignItems: "center",
+                                flexWrap: "wrap",
+                                gap: "0.4rem",
                                 paddingTop: "0.5rem",
                                 borderTop: "1px dashed #232730",
                                 fontSize: "0.84rem",
                                 color: "#9ca3af",
                               }}
                             >
-                              <span>已輸入加總：{formatNTD(enteredSum)}</span>
+                              <span>
+                                已輸入加總：
+                                {formatForeignAmount(
+                                  expenseCurrency,
+                                  enteredSum
+                                )}
+                                {expenseCurrency !== "TWD"
+                                  ? `（約 ${formatNTD(enteredTwdSum)}）`
+                                  : ""}
+                              </span>
                               {targetTotal > 0 ? (
                                 <span
                                   style={{
@@ -1412,13 +1626,19 @@ export default function App() {
                                   {Math.abs(diff) <= 0.01
                                     ? "金額相符 ✓"
                                     : diff > 0
-                                    ? `還差 ${formatNTD(diff)}`
-                                    : `超出 ${formatNTD(Math.abs(diff))}`}
+                                    ? `還差 ${formatForeignAmount(
+                                        expenseCurrency,
+                                        diff
+                                      )}`
+                                    : `超出 ${formatForeignAmount(
+                                        expenseCurrency,
+                                        Math.abs(diff)
+                                      )}`}
                                 </span>
                               ) : (
                                 <span style={{ color: "#6ee7b7" }}>
                                   送出時將自動帶入總金額{" "}
-                                  {formatNTD(enteredSum)}
+                                  {formatNTD(enteredTwdSum)}
                                 </span>
                               )}
                             </div>
