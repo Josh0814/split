@@ -21,7 +21,8 @@ export async function updateUserPaymentLink(userId, paymentLink) {
 }
 
 /**
- * 建立一筆結算還款紀錄並標記為已確認 (settlements)
+ * 建立一筆結算還款紀錄 (settlements)
+ * status 可為 "pending_recipient"（付款人已申報，待收款人確認）或 "confirmed"（收款人已確認結清）
  */
 export async function recordSettlement({
   groupId,
@@ -30,12 +31,16 @@ export async function recordSettlement({
   toUserId,
   toUserName,
   amount,
+  status = "confirmed",
   note = "",
 }) {
   const numericAmount = Number(amount);
   if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
     throw new Error("結算金額必須大於 0。");
   }
+
+  const normalizedStatus =
+    status === "pending_recipient" ? "pending_recipient" : "confirmed";
 
   const settlementRef = doc(collection(db, "settlements"));
   await setDoc(settlementRef, {
@@ -45,13 +50,26 @@ export async function recordSettlement({
     toUserId,
     toUserName,
     amount: numericAmount,
-    status: "confirmed",
+    status: normalizedStatus,
     note: note.trim(),
     createdAt: serverTimestamp(),
-    confirmedAt: serverTimestamp(),
+    confirmedAt: normalizedStatus === "confirmed" ? serverTimestamp() : null,
   });
 
   return { id: settlementRef.id };
+}
+
+/**
+ * 收款人確認已收到款項，將待確認紀錄正式變更為 confirmed
+ */
+export async function confirmSettlement(settlementId) {
+  if (!settlementId) {
+    throw new Error("缺少結算紀錄 ID。");
+  }
+  await updateDoc(doc(db, "settlements", settlementId), {
+    status: "confirmed",
+    confirmedAt: serverTimestamp(),
+  });
 }
 
 /**

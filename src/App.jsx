@@ -27,6 +27,7 @@ import {
 import {
   updateUserPaymentLink,
   recordSettlement,
+  confirmSettlement,
   getGroupSettlements,
   calculateSuggestedTransfers,
 } from "./services/settlementService";
@@ -1522,6 +1523,18 @@ export default function App() {
                       {transfers.map((t, idx) => {
                         const recipientLink = paymentMap[t.toUserId] || "";
                         const isUrl = /^https?:\/\//i.test(recipientLink);
+                        const isRecipient = Boolean(
+                          user?.userId && user.userId === t.toUserId
+                        );
+                        const isPayer = Boolean(
+                          user?.userId && user.userId === t.fromUserId
+                        );
+                        const pendingSettlement = settlements.find(
+                          (st) =>
+                            st.status === "pending_recipient" &&
+                            st.fromUserId === t.fromUserId &&
+                            st.toUserId === t.toUserId
+                        );
 
                         return (
                           <div
@@ -1550,6 +1563,24 @@ export default function App() {
                                 <strong style={{ color: "#fbbf24" }}>
                                   {formatNTD(t.amount)}
                                 </strong>
+                                {pendingSettlement && (
+                                  <span
+                                    style={{
+                                      marginLeft: "0.45rem",
+                                      padding: "0.12rem 0.45rem",
+                                      borderRadius: "999px",
+                                      fontSize: "0.75rem",
+                                      fontWeight: 700,
+                                      backgroundColor:
+                                        "rgba(59, 130, 246, 0.2)",
+                                      color: "#93c5fd",
+                                      border:
+                                        "1px solid rgba(59, 130, 246, 0.45)",
+                                    }}
+                                  >
+                                    待 {t.toUserName} 確認收款
+                                  </span>
+                                )}
                                 {deadlineStatus?.isOverdue && (
                                   <span
                                     style={{
@@ -1587,29 +1618,99 @@ export default function App() {
                                   </span>
                                 )}
                               </span>
-                              <button
-                                type="button"
-                                className="btn btn-success"
-                                onClick={async () => {
-                                  try {
-                                    await recordSettlement({
-                                      groupId: activeGroup.id,
-                                      ...t,
-                                    });
-                                    setActionMsg("已記錄還款");
-                                    await openGroup(
-                                      activeGroup,
-                                      user,
-                                      "settle"
-                                    );
-                                    await loadGroupsAndStats(user.userId);
-                                  } catch (err) {
-                                    setActionMsg(err.message || "記錄還款失敗");
-                                  }
-                                }}
-                              >
-                                標記已還款
-                              </button>
+
+                              {isRecipient ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-success"
+                                  onClick={async () => {
+                                    try {
+                                      if (pendingSettlement?.id) {
+                                        await confirmSettlement(
+                                          pendingSettlement.id
+                                        );
+                                      } else {
+                                        await recordSettlement({
+                                          groupId: activeGroup.id,
+                                          ...t,
+                                          status: "confirmed",
+                                        });
+                                      }
+                                      setActionMsg(
+                                        pendingSettlement
+                                          ? `已確認收到 ${t.fromUserName} 的還款，標記為已結清`
+                                          : "已確認收款並標記為已結清"
+                                      );
+                                      await openGroup(
+                                        activeGroup,
+                                        user,
+                                        "settle"
+                                      );
+                                      await loadGroupsAndStats(user.userId);
+                                    } catch (err) {
+                                      setActionMsg(
+                                        err.message || "確認結清失敗"
+                                      );
+                                    }
+                                  }}
+                                >
+                                  {pendingSettlement
+                                    ? "確認收到款項（結清）"
+                                    : "確認已收款"}
+                                </button>
+                              ) : isPayer ? (
+                                pendingSettlement ? (
+                                  <span
+                                    style={{
+                                      fontSize: "0.82rem",
+                                      color: "#93c5fd",
+                                    }}
+                                  >
+                                    已回報轉帳，等待 {t.toUserName} 確認
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    style={{
+                                      borderColor: "rgba(59, 130, 246, 0.5)",
+                                      color: "#93c5fd",
+                                    }}
+                                    onClick={async () => {
+                                      try {
+                                        await recordSettlement({
+                                          groupId: activeGroup.id,
+                                          ...t,
+                                          status: "pending_recipient",
+                                        });
+                                        setActionMsg(
+                                          `已送出「我已轉帳」，需由 ${t.toUserName} 確認後才會變更為已結清`
+                                        );
+                                        await openGroup(
+                                          activeGroup,
+                                          user,
+                                          "settle"
+                                        );
+                                      } catch (err) {
+                                        setActionMsg(
+                                          err.message || "送出轉帳通知失敗"
+                                        );
+                                      }
+                                    }}
+                                  >
+                                    我已轉帳（待確認）
+                                  </button>
+                                )
+                              ) : (
+                                <span
+                                  style={{
+                                    fontSize: "0.82rem",
+                                    color: "#9ca3af",
+                                  }}
+                                >
+                                  僅收款人可確認結清
+                                </span>
+                              )}
                             </div>
 
                             <div
@@ -2246,4 +2347,3 @@ export default function App() {
     </div>
   );
 }
-
