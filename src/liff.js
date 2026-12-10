@@ -210,7 +210,8 @@ export async function sendPaymentReminderViaLine({
     .filter(Boolean)
     .join("\n");
 
-  if (typeof liff !== "undefined" && liff.isInClient()) {
+  // LINE 內建瀏覽器，或外部瀏覽器已用 LINE 登入，都嘗試開啟好友選擇器
+  if (LIFF_ID && (liff.isInClient() || liff.isLoggedIn())) {
     await liff.ready;
 
     if (!liff.isApiAvailable("shareTargetPicker")) {
