@@ -1,9 +1,10 @@
 import {
   collection,
   doc,
-  getDocs,
   setDoc,
+  addDoc,
   updateDoc,
+  getDocs,
   query,
   where,
   serverTimestamp,
@@ -11,18 +12,29 @@ import {
 import { db } from "../firebase";
 
 /**
- * 更新使用者的個人收款連結 (paymentLink)
+ * 更新使用者的個人收款資訊（文字連結/帳號）與收款 QR Code / 帳戶照片
  */
-export async function updateUserPaymentLink(userId, paymentLink) {
-  await updateDoc(doc(db, "users", userId), {
-    paymentLink: paymentLink.trim(),
-    updatedAt: serverTimestamp(),
-  });
+export async function updateUserPaymentLink(
+  userId,
+  paymentLink,
+  paymentQrImage = undefined
+) {
+  if (!userId) throw new Error("找不到使用者 ID");
+  const payload = {
+    paymentLink: String(paymentLink || "").trim(),
+    updatedAt: new Date().toISOString(),
+  };
+  if (paymentQrImage !== undefined) {
+    payload.paymentQrImage = paymentQrImage || "";
+  }
+  await setDoc(doc(db, "users", userId), payload, { merge: true });
 }
 
 /**
- * 建立一筆結算還款紀錄 (settlements)
- * status 可為 "pending_recipient"（付款人已申報，待收款人確認）或 "confirmed"（收款人已確認結清）
+ * 建立一筆結算紀錄
+ * status:
+ * - "pending_recipient"：付款人回報「我已轉帳」，尚待收款人確認（不計入已結清餘額）
+ * - "confirmed"：收款人已確認收到款項（正式計入已結清餘額）
  */
 export async function recordSettlement({
   groupId,
@@ -32,40 +44,35 @@ export async function recordSettlement({
   toUserName,
   amount,
   status = "confirmed",
-  note = "",
 }) {
+  if (!groupId || !fromUserId || !toUserId) {
+    throw new Error("缺少必要的結算成員資訊");
+  }
   const numericAmount = Number(amount);
   if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-    throw new Error("結算金額必須大於 0。");
+    throw new Error("結算金額必須大於 0");
   }
 
-  const normalizedStatus =
-    status === "pending_recipient" ? "pending_recipient" : "confirmed";
-
-  const settlementRef = doc(collection(db, "settlements"));
-  await setDoc(settlementRef, {
+  const docRef = await addDoc(collection(db, "settlements"), {
     groupId,
     fromUserId,
-    fromUserName,
+    fromUserName: fromUserName || "成員",
     toUserId,
-    toUserName,
-    amount: numericAmount,
-    status: normalizedStatus,
-    note: note.trim(),
+    toUserName: toUserName || "成員",
+    amount: Number(numericAmount.toFixed(2)),
+    status,
     createdAt: serverTimestamp(),
-    confirmedAt: normalizedStatus === "confirmed" ? serverTimestamp() : null,
+    ...(status === "confirmed" ? { confirmedAt: serverTimestamp() } : {}),
   });
 
-  return { id: settlementRef.id };
+  return docRef.id;
 }
 
 /**
- * 收款人確認已收到款項，將待確認紀錄正式變更為 confirmed
+ * 收款人確認收到款項，將 pending_recipient 更新為 confirmed
  */
 export async function confirmSettlement(settlementId) {
-  if (!settlementId) {
-    throw new Error("缺少結算紀錄 ID。");
-  }
+  if (!settlementId) throw new Error("找不到結算紀錄 ID");
   await updateDoc(doc(db, "settlements", settlementId), {
     status: "confirmed",
     confirmedAt: serverTimestamp(),
@@ -76,34 +83,40 @@ export async function confirmSettlement(settlementId) {
  * 取得某群組的所有結算紀錄
  */
 export async function getGroupSettlements(groupId) {
+  if (!groupId) return [];
   const q = query(
     collection(db, "settlements"),
     where("groupId", "==", groupId)
   );
   const snap = await getDocs(q);
-  const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-
-  return list.sort((a, b) => {
-    const aTime = a.createdAt?.toMillis?.() ?? 0;
-    const bTime = b.createdAt?.toMillis?.() ?? 0;
-    return bTime - aTime;
-  });
+  return snap.docs.map((d) => ({
+    id: d.id,
+    ...d.data(),
+  }));
 }
 
 /**
- * 根據每位成員的淨額（已計入既有結算）計算最少筆數的轉帳建議
- * @param {Array} memberBalances - [{ userId, displayName, net }]
+ * 根據每位成員的淨額（net > 0 代表應收回，net < 0 代表應付出）
+ * 計算最少筆數的最佳化轉帳建議清單
  */
-export function calculateSuggestedTransfers(memberBalances) {
+export function calculateSuggestedTransfers(balances = []) {
   const debtors = [];
   const creditors = [];
 
-  for (const m of memberBalances) {
-    const net = Number(m.net.toFixed(2));
+  for (const b of balances) {
+    const net = Number(Number(b.net || 0).toFixed(2));
     if (net < -0.01) {
-      debtors.push({ userId: m.userId, displayName: m.displayName, amount: Math.abs(net) });
+      debtors.push({
+        userId: b.userId || b.id,
+        userName: b.displayName || "成員",
+        amount: Math.abs(net),
+      });
     } else if (net > 0.01) {
-      creditors.push({ userId: m.userId, displayName: m.displayName, amount: net });
+      creditors.push({
+        userId: b.userId || b.id,
+        userName: b.displayName || "成員",
+        amount: net,
+      });
     }
   }
 
@@ -117,23 +130,25 @@ export function calculateSuggestedTransfers(memberBalances) {
   while (i < debtors.length && j < creditors.length) {
     const debtor = debtors[i];
     const creditor = creditors[j];
-    const payAmount = Number(Math.min(debtor.amount, creditor.amount).toFixed(2));
+    const transferAmt = Number(
+      Math.min(debtor.amount, creditor.amount).toFixed(2)
+    );
 
-    if (payAmount > 0) {
+    if (transferAmt > 0.01) {
       transfers.push({
         fromUserId: debtor.userId,
-        fromUserName: debtor.displayName,
+        fromUserName: debtor.userName,
         toUserId: creditor.userId,
-        toUserName: creditor.displayName,
-        amount: payAmount,
+        toUserName: creditor.userName,
+        amount: transferAmt,
       });
     }
 
-    debtor.amount = Number((debtor.amount - payAmount).toFixed(2));
-    creditor.amount = Number((creditor.amount - payAmount).toFixed(2));
+    debtor.amount = Number((debtor.amount - transferAmt).toFixed(2));
+    creditor.amount = Number((creditor.amount - transferAmt).toFixed(2));
 
-    if (debtor.amount <= 0.01) i++;
-    if (creditor.amount <= 0.01) j++;
+    if (debtor.amount <= 0.01) i += 1;
+    if (creditor.amount <= 0.01) j += 1;
   }
 
   return transfers;

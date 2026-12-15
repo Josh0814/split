@@ -83,6 +83,37 @@ function formatExpenseDateTime(createdAt) {
   });
 }
 
+function compressImageToDataUrl(file, maxSide = 720, quality = 0.78) {
+  return new Promise((resolve, reject) => {
+    if (!file || !file.type.startsWith("image/")) {
+      reject(new Error("請選擇有效的圖片檔案（JPG / PNG / WebP）"));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+        const targetW = Math.round(img.width * scale);
+        const targetH = Math.round(img.height * scale);
+        const canvas = document.createElement("canvas");
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, targetW, targetH);
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        const dataUrl = canvas.toDataURL("image/jpeg", quality);
+        resolve(dataUrl);
+      };
+      img.onerror = () => reject(new Error("圖片讀取失敗，請換一張再試"));
+      img.src = reader.result;
+    };
+    reader.onerror = () => reject(new Error("無法讀取選取的檔案"));
+    reader.readAsDataURL(file);
+  });
+}
+
 function getDeadlineStatus(deadlineStr) {
   if (!deadlineStr) return null;
   const today = new Date();
@@ -134,17 +165,21 @@ export default function App() {
 
   const [members, setMembers] = useState([]);
   const [paymentMap, setPaymentMap] = useState({});
+  const [paymentImageMap, setPaymentImageMap] = useState({});
   const [expenses, setExpenses] = useState([]);
   const [splitDetails, setSplitDetails] = useState([]);
   const [settlements, setSettlements] = useState([]);
 
   const [modalMode, setModalMode] = useState(null);
+  const [previewQrData, setPreviewQrData] = useState(null);
   const [showAddExpense, setShowAddExpense] = useState(false);
   const [groupName, setGroupName] = useState("");
   const [groupDesc, setGroupDesc] = useState("");
   const [inviteCodeInput, setInviteCodeInput] = useState("");
   const [guestNameInput, setGuestNameInput] = useState("");
   const [paymentLinkInput, setPaymentLinkInput] = useState("");
+  const [paymentQrInput, setPaymentQrInput] = useState("");
+  const [processingQr, setProcessingQr] = useState(false);
   const [deadlineInput, setDeadlineInput] = useState("");
   const [savingDeadline, setSavingDeadline] = useState(false);
   const [actionMsg, setActionMsg] = useState("");
@@ -275,19 +310,28 @@ export default function App() {
 
   async function loadMemberPaymentLinks(memberList, currentUser) {
     const map = {};
-    if (currentUser?.userId && currentUser?.paymentLink) {
-      map[currentUser.userId] = currentUser.paymentLink.trim();
+    const imgMap = {};
+    if (currentUser?.userId) {
+      if (currentUser.paymentLink) {
+        map[currentUser.userId] = currentUser.paymentLink.trim();
+      }
+      if (currentUser.paymentQrImage) {
+        imgMap[currentUser.userId] = currentUser.paymentQrImage;
+      }
     }
 
     await Promise.all(
       memberList.map(async (m) => {
         if (!m.userId || String(m.userId).startsWith("guest_")) return;
-        if (map[m.userId]) return;
+        if (map[m.userId] && imgMap[m.userId]) return;
         try {
           const snap = await getDoc(doc(db, "users", m.userId));
           if (snap.exists()) {
-            const link = String(snap.data()?.paymentLink || "").trim();
+            const data = snap.data() || {};
+            const link = String(data.paymentLink || "").trim();
+            const qrImg = String(data.paymentQrImage || "").trim();
             if (link) map[m.userId] = link;
+            if (qrImg) imgMap[m.userId] = qrImg;
           }
         } catch {
           // 忽略單一成員讀取失敗
@@ -296,6 +340,7 @@ export default function App() {
     );
 
     setPaymentMap(map);
+    setPaymentImageMap(imgMap);
   }
 
   async function loadGroupsAndStats(userId) {
@@ -382,6 +427,7 @@ export default function App() {
     setExpenses([]);
     setMembers([]);
     setPaymentMap({});
+    setPaymentImageMap({});
     setSplitDetails([]);
     setSettlements([]);
 
@@ -487,25 +533,42 @@ export default function App() {
 
         const u = await initLiffAndGetUser();
         if (u) {
-          setUser(u);
-          setPaymentLinkInput(u.paymentLink || "");
+          let mergedUser = { ...u };
+          try {
+            const snap = await getDoc(doc(db, "users", u.userId));
+            if (snap.exists()) {
+              const d = snap.data() || {};
+              mergedUser = {
+                ...mergedUser,
+                paymentLink: d.paymentLink || mergedUser.paymentLink || "",
+                paymentQrImage: d.paymentQrImage || "",
+              };
+            }
+          } catch {
+            // 忽略額外讀取失敗
+          }
+
+          setUser(mergedUser);
+          setPaymentLinkInput(mergedUser.paymentLink || "");
+          setPaymentQrInput(mergedUser.paymentQrImage || "");
+
           const pending = sessionStorage.getItem("pendingInviteCode");
           if (pending) {
             sessionStorage.removeItem("pendingInviteCode");
             try {
               const joined = await joinGroupByInviteCode({
                 inviteCode: pending,
-                user: u,
+                user: mergedUser,
               });
-              await loadGroupsAndStats(u.userId);
-              await openGroup(joined, u, "overview");
+              await loadGroupsAndStats(mergedUser.userId);
+              await openGroup(joined, mergedUser, "overview");
               setActionMsg(`已加入「${joined.name}」`);
               return;
             } catch (err) {
               setActionMsg(err.message || "加入群組失敗");
             }
           }
-          await loadGroupsAndStats(u.userId);
+          await loadGroupsAndStats(mergedUser.userId);
         }
       } catch (err) {
         setError(err.message || "登入發生錯誤");
@@ -673,7 +736,11 @@ export default function App() {
             <button
               type="button"
               className="btn btn-secondary"
-              onClick={() => setModalMode("payment")}
+              onClick={() => {
+                setPaymentLinkInput(user.paymentLink || "");
+                setPaymentQrInput(user.paymentQrImage || "");
+                setModalMode("payment");
+              }}
             >
               收款設定
             </button>
@@ -1766,6 +1833,7 @@ export default function App() {
                     >
                       {transfers.map((t, idx) => {
                         const recipientLink = paymentMap[t.toUserId] || "";
+                        const recipientQr = paymentImageMap[t.toUserId] || "";
                         const isUrl = /^https?:\/\//i.test(recipientLink);
                         const isRecipient = Boolean(
                           user?.userId && user.userId === t.toUserId
@@ -1965,22 +2033,58 @@ export default function App() {
                                 display: "flex",
                                 justifyContent: "space-between",
                                 alignItems: "center",
-                                gap: "0.5rem",
+                                gap: "0.65rem",
                                 flexWrap: "wrap",
                                 fontSize: "0.84rem",
                                 color: "#9ca3af",
                               }}
                             >
-                              <span style={{ wordBreak: "break-all" }}>
-                                {t.toUserName} 收款資訊：
-                                {recipientLink ? (
-                                  <strong style={{ color: "#e5e7eb" }}>
-                                    {recipientLink}
-                                  </strong>
-                                ) : (
-                                  <span>尚未設定收款資訊</span>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: "0.6rem",
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                {recipientQr && (
+                                  <img
+                                    src={recipientQr}
+                                    alt={`${t.toUserName} 收款照片`}
+                                    style={{
+                                      width: "52px",
+                                      height: "52px",
+                                      objectFit: "cover",
+                                      borderRadius: "8px",
+                                      border: "1px solid #374151",
+                                      cursor: "pointer",
+                                      backgroundColor: "#fff",
+                                    }}
+                                    title="點擊放大查看收款照片"
+                                    onClick={() =>
+                                      setPreviewQrData({
+                                        name: t.toUserName,
+                                        image: recipientQr,
+                                        link: recipientLink,
+                                      })
+                                    }
+                                  />
                                 )}
-                              </span>
+                                <span style={{ wordBreak: "break-all" }}>
+                                  {t.toUserName} 收款資訊：
+                                  {recipientLink ? (
+                                    <strong style={{ color: "#e5e7eb" }}>
+                                      {recipientLink}
+                                    </strong>
+                                  ) : recipientQr ? (
+                                    <strong style={{ color: "#6ee7b7" }}>
+                                      已附上收款 QR / 照片
+                                    </strong>
+                                  ) : (
+                                    <span>尚未設定收款資訊</span>
+                                  )}
+                                </span>
+                              </div>
 
                               <div
                                 style={{
@@ -1989,6 +2093,27 @@ export default function App() {
                                   flexWrap: "wrap",
                                 }}
                               >
+                                {recipientQr && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    style={{
+                                      padding: "0.25rem 0.6rem",
+                                      fontSize: "0.78rem",
+                                      borderColor: "rgba(34, 197, 139, 0.5)",
+                                      color: "#6ee7b7",
+                                    }}
+                                    onClick={() =>
+                                      setPreviewQrData({
+                                        name: t.toUserName,
+                                        image: recipientQr,
+                                        link: recipientLink,
+                                      })
+                                    }
+                                  >
+                                    查看收款照片
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   className="btn btn-primary"
@@ -2543,28 +2668,182 @@ export default function App() {
                 onSubmit={async (e) => {
                   e.preventDefault();
                   try {
-                    await updateUserPaymentLink(user.userId, paymentLinkInput);
-                    setUser((p) => ({
-                      ...p,
+                    await updateUserPaymentLink(
+                      user.userId,
+                      paymentLinkInput,
+                      paymentQrInput
+                    );
+                    const updatedUser = {
+                      ...user,
                       paymentLink: paymentLinkInput.trim(),
+                      paymentQrImage: paymentQrInput,
+                    };
+                    setUser(updatedUser);
+                    setPaymentMap((prev) => ({
+                      ...prev,
+                      [user.userId]: paymentLinkInput.trim(),
+                    }));
+                    setPaymentImageMap((prev) => ({
+                      ...prev,
+                      [user.userId]: paymentQrInput,
                     }));
                     setModalMode(null);
-                    setActionMsg("已更新個人收款連結！");
+                    setActionMsg("已更新個人收款資訊與照片！");
                   } catch (err) {
-                    setActionMsg(err.message || "更新收款連結失敗");
+                    setActionMsg(err.message || "更新收款資訊失敗");
                   }
                 }}
               >
                 <h3 style={{ marginTop: 0 }}>個人收款資訊</h3>
+                <label
+                  style={{
+                    display: "block",
+                    fontSize: "0.84rem",
+                    color: "#9ca3af",
+                    marginBottom: "0.35rem",
+                  }}
+                >
+                  LINE Pay 連結 / 銀行代碼與帳號
+                </label>
                 <input
                   type="text"
                   className="input-dark"
-                  style={{ marginBottom: "1rem" }}
-                  placeholder="LINE Pay 連結或銀行帳號"
+                  style={{ marginBottom: "0.85rem" }}
+                  placeholder="例如：822-123456789012 或 LINE Pay 連結"
                   value={paymentLinkInput}
                   onChange={(e) => setPaymentLinkInput(e.target.value)}
                   autoFocus
                 />
+
+                <label
+                  style={{
+                    display: "block",
+                    fontSize: "0.84rem",
+                    color: "#9ca3af",
+                    marginBottom: "0.4rem",
+                  }}
+                >
+                  收款 QR Code / 帳戶照片（選填，系統自動壓縮）
+                </label>
+
+                <div
+                  style={{
+                    padding: "0.75rem",
+                    borderRadius: "10px",
+                    backgroundColor: "#0f1115",
+                    border: "1px dashed #374151",
+                    marginBottom: "1rem",
+                    textAlign: "center",
+                  }}
+                >
+                  {paymentQrInput ? (
+                    <div>
+                      <img
+                        src={paymentQrInput}
+                        alt="收款 QR 預覽"
+                        style={{
+                          maxWidth: "200px",
+                          maxHeight: "200px",
+                          borderRadius: "10px",
+                          backgroundColor: "#fff",
+                          padding: "4px",
+                          marginBottom: "0.6rem",
+                        }}
+                      />
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "center",
+                          gap: "0.5rem",
+                        }}
+                      >
+                        <label
+                          className="btn btn-secondary"
+                          style={{
+                            cursor: "pointer",
+                            fontSize: "0.82rem",
+                            padding: "0.3rem 0.65rem",
+                          }}
+                        >
+                          更換照片
+                          <input
+                            type="file"
+                            accept="image/*"
+                            style={{ display: "none" }}
+                            onChange={async (e) => {
+                              const file = e.target.files?.[0];
+                              if (!file) return;
+                              setProcessingQr(true);
+                              try {
+                                const compressed =
+                                  await compressImageToDataUrl(file);
+                                setPaymentQrInput(compressed);
+                              } catch (err) {
+                                setActionMsg(err.message || "圖片處理失敗");
+                              } finally {
+                                setProcessingQr(false);
+                              }
+                            }}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          style={{
+                            fontSize: "0.82rem",
+                            padding: "0.3rem 0.65rem",
+                            color: "#f87171",
+                            borderColor: "rgba(248,113,113,0.4)",
+                          }}
+                          onClick={() => setPaymentQrInput("")}
+                        >
+                          移除照片
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <label
+                      style={{
+                        display: "inline-flex",
+                        flexDirection: "column",
+                        alignItems: "center",
+                        gap: "0.35rem",
+                        cursor: "pointer",
+                        color: "#9ca3af",
+                        fontSize: "0.86rem",
+                        padding: "0.5rem 0",
+                      }}
+                    >
+                      <span style={{ fontSize: "1.4rem" }}>📷</span>
+                      <span>
+                        {processingQr
+                          ? "正在壓縮處理照片..."
+                          : "點此選擇 LINE Pay / 銀行 QR Code 照片"}
+                      </span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        style={{ display: "none" }}
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          setProcessingQr(true);
+                          try {
+                            const compressed = await compressImageToDataUrl(
+                              file
+                            );
+                            setPaymentQrInput(compressed);
+                          } catch (err) {
+                            setActionMsg(err.message || "圖片處理失敗");
+                          } finally {
+                            setProcessingQr(false);
+                          }
+                        }}
+                      />
+                    </label>
+                  )}
+                </div>
+
                 <div
                   style={{
                     display: "flex",
@@ -2579,12 +2858,84 @@ export default function App() {
                   >
                     取消
                   </button>
-                  <button type="submit" className="btn btn-primary">
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={processingQr}
+                  >
                     儲存
                   </button>
                 </div>
               </form>
             )}
+          </div>
+        </div>
+      )}
+
+      {previewQrData && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setPreviewQrData(null)}
+        >
+          <div
+            className="modal-box"
+            style={{ textAlign: "center", maxWidth: "360px" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 style={{ marginTop: 0 }}>{previewQrData.name} 的收款照片</h3>
+            <img
+              src={previewQrData.image}
+              alt={`${previewQrData.name} 收款照片`}
+              style={{
+                width: "100%",
+                maxWidth: "280px",
+                borderRadius: "12px",
+                backgroundColor: "#fff",
+                padding: "6px",
+                marginBottom: "0.75rem",
+              }}
+            />
+            {previewQrData.link && (
+              <p
+                style={{
+                  fontSize: "0.86rem",
+                  color: "#e5e7eb",
+                  wordBreak: "break-all",
+                  marginBottom: "0.85rem",
+                }}
+              >
+                {previewQrData.link}
+              </p>
+            )}
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "center",
+                gap: "0.5rem",
+              }}
+            >
+              {previewQrData.link && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() =>
+                    handleCopyText(
+                      previewQrData.link,
+                      `已複製 ${previewQrData.name} 的收款資訊！`
+                    )
+                  }
+                >
+                  複製帳號/連結
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setPreviewQrData(null)}
+              >
+                關閉
+              </button>
+            </div>
           </div>
         </div>
       )}
