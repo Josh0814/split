@@ -474,6 +474,27 @@ export default function App() {
 
   async function handleLeaveGroup() {
     if (!activeGroup || !user || leavingGroup) return;
+
+    const currentBalances = calcBalances(
+      members,
+      expenses,
+      splitDetails,
+      settlements
+    );
+    const currentNet = toSafeNumber(
+      currentBalances.find((b) => b.userId === user.userId)?.net
+    );
+    if (Math.abs(currentNet) > 0.01) {
+      const statusText =
+        currentNet > 0
+          ? `尚有 ${formatNTD(currentNet)} 待收回`
+          : `尚有 ${formatNTD(Math.abs(currentNet))} 待支付`;
+      setActionMsg(
+        `此群組帳目尚未結清（你目前${statusText}），結清後才能退出群組。`
+      );
+      return;
+    }
+
     const confirmed = window.confirm(
       `確定要退出「${activeGroup.name}」嗎？退出後需重新輸入邀請碼或透過邀請連結才能再次加入。`
     );
@@ -613,6 +634,11 @@ export default function App() {
   const myGroupBalance = useMemo(
     () => balances.find((b) => b.userId === user?.userId)?.net || 0,
     [balances, user]
+  );
+
+  const hasUnsettledBalance = useMemo(
+    () => Math.abs(toSafeNumber(myGroupBalance)) > 0.01,
+    [myGroupBalance]
   );
 
   const transfers = useMemo(
@@ -2524,20 +2550,32 @@ export default function App() {
                       退出群組
                     </div>
                     <div style={{ fontSize: "0.84rem", color: "#9ca3af" }}>
-                      退出後將不再出現在你的群組列表中
+                      {hasUnsettledBalance
+                        ? `尚有未結清款項（${
+                            myGroupBalance > 0
+                              ? `待收回 ${formatNTD(myGroupBalance)}`
+                              : `待支付 ${formatNTD(Math.abs(myGroupBalance))}`
+                          }），結清後才能退出`
+                        : "退出後將不再出現在你的群組列表中"}
                     </div>
                   </div>
                   <button
                     type="button"
                     className="btn btn-secondary"
-                    disabled={leavingGroup}
+                    disabled={leavingGroup || hasUnsettledBalance}
                     style={{
                       borderColor: "rgba(248,113,113,0.45)",
                       color: "#f87171",
+                      opacity: hasUnsettledBalance ? 0.5 : 1,
+                      cursor: hasUnsettledBalance ? "not-allowed" : "pointer",
                     }}
                     onClick={handleLeaveGroup}
                   >
-                    {leavingGroup ? "退出中..." : "退出群組"}
+                    {leavingGroup
+                      ? "退出中..."
+                      : hasUnsettledBalance
+                      ? "帳目未結清無法退出"
+                      : "退出群組"}
                   </button>
                 </div>
               </div>
