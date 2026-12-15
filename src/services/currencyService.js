@@ -10,12 +10,8 @@ export const SUPPORTED_CURRENCIES = [
 ];
 
 const CACHE_KEY = "split_helper_twd_rates_v1";
-const CACHE_TTL_MS = 60 * 60 * 1000; // 快取 1 小時
+const CACHE_TTL_MS = 60 * 60 * 1000;
 
-/**
- * 取得各外幣兌換成 1 單位外幣 = 多少 TWD 的匯率表
- * 例如 rates.JPY = 0.2145 代表 1 日圓 = 0.2145 台幣
- */
 export async function fetchRatesToTwd() {
   const fallbackRates = Object.fromEntries(
     SUPPORTED_CURRENCIES.map((c) => [c.code, c.defaultRate])
@@ -25,8 +21,16 @@ export async function fetchRatesToTwd() {
     const cachedRaw = sessionStorage.getItem(CACHE_KEY);
     if (cachedRaw) {
       const cached = JSON.parse(cachedRaw);
-      if (cached?.timestamp && Date.now() - cached.timestamp < CACHE_TTL_MS && cached.rates) {
-        return { rates: { ...fallbackRates, ...cached.rates }, isLive: true, updatedAt: cached.updatedAt || "" };
+      if (
+        cached?.timestamp &&
+        Date.now() - cached.timestamp < CACHE_TTL_MS &&
+        cached.rates
+      ) {
+        return {
+          rates: { ...fallbackRates, ...cached.rates },
+          isLive: true,
+          updatedAt: cached.updatedAt || "",
+        };
       }
     }
   } catch {
@@ -44,7 +48,6 @@ export async function fetchRatesToTwd() {
         if (cur.code === "TWD") continue;
         const twdToForeign = Number(data.rates[cur.code]);
         if (Number.isFinite(twdToForeign) && twdToForeign > 0) {
-          // 1 TWD = X 外幣 => 1 外幣 = (1 / X) TWD
           toTwdMap[cur.code] = Number((1 / twdToForeign).toFixed(6));
         } else {
           toTwdMap[cur.code] = cur.defaultRate;

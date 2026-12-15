@@ -63,6 +63,26 @@ function formatNTD(val) {
   })}`;
 }
 
+function formatExpenseDateTime(createdAt) {
+  if (!createdAt) return "";
+  const dt = createdAt?.toDate
+    ? createdAt.toDate()
+    : createdAt instanceof Date
+    ? createdAt
+    : new Date(createdAt);
+
+  if (Number.isNaN(dt.getTime())) return "";
+
+  return dt.toLocaleString("zh-TW", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
 function getDeadlineStatus(deadlineStr) {
   if (!deadlineStr) return null;
   const today = new Date();
@@ -1653,50 +1673,54 @@ export default function App() {
                   </form>
                 )}
 
-                {expenses.map((exp) => (
-                  <div
-                    key={exp.id}
-                    className="card-surface"
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: "0.75rem",
-                    }}
-                  >
-                    <div>
-                      <strong>{exp.title}</strong>
-                      <div style={{ fontSize: "0.85rem", color: "#9ca3af" }}>
-                        {exp.paidByName} 付款 ・{" "}
-                        {exp.splitType === "exact"
-                          ? `${exp.participantIds?.length || 0} 人各別分攤`
-                          : `${exp.participantIds?.length || 0} 人平分`}
-                      </div>
-                    </div>
+                {expenses.map((exp) => {
+                  const createdText = formatExpenseDateTime(exp.createdAt);
+                  return (
                     <div
+                      key={exp.id}
+                      className="card-surface"
                       style={{
                         display: "flex",
+                        justifyContent: "space-between",
                         alignItems: "center",
                         gap: "0.75rem",
                       }}
                     >
-                      <strong>{formatNTD(exp.amount)}</strong>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
+                      <div>
+                        <strong>{exp.title}</strong>
+                        <div style={{ fontSize: "0.85rem", color: "#9ca3af" }}>
+                          {exp.paidByName} 付款 ・{" "}
+                          {exp.splitType === "exact"
+                            ? `${exp.participantIds?.length || 0} 人各別分攤`
+                            : `${exp.participantIds?.length || 0} 人平分`}
+                          {createdText ? ` ・ ${createdText}` : ""}
+                        </div>
+                      </div>
+                      <div
                         style={{
-                          padding: "0.3rem 0.65rem",
-                          fontSize: "0.82rem",
-                          color: "#f87171",
-                          borderColor: "rgba(248,113,113,0.35)",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: "0.75rem",
                         }}
-                        onClick={() => handleDeleteExpense(exp)}
                       >
-                        刪除
-                      </button>
+                        <strong>{formatNTD(exp.amount)}</strong>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          style={{
+                            padding: "0.3rem 0.65rem",
+                            fontSize: "0.82rem",
+                            color: "#f87171",
+                            borderColor: "rgba(248,113,113,0.35)",
+                          }}
+                          onClick={() => handleDeleteExpense(exp)}
+                        >
+                          刪除
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
