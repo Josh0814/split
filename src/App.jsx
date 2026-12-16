@@ -114,6 +114,23 @@ function compressImageToDataUrl(file, maxSide = 720, quality = 0.78) {
   });
 }
 
+function addDaysToDateStr(baseDateStr, addDays) {
+  const base = baseDateStr
+    ? new Date(`${baseDateStr}T00:00:00`)
+    : new Date();
+  if (Number.isNaN(base.getTime())) {
+    const fallback = new Date();
+    fallback.setDate(fallback.getDate() + addDays);
+    return fallback.toISOString().slice(0, 10);
+  }
+  const next = new Date(base);
+  next.setDate(next.getDate() + addDays);
+  const y = next.getFullYear();
+  const m = String(next.getMonth() + 1).padStart(2, "0");
+  const d = String(next.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
 function getDeadlineStatus(deadlineStr) {
   if (!deadlineStr) return null;
   const today = new Date();
@@ -123,18 +140,33 @@ function getDeadlineStatus(deadlineStr) {
 
   const diffDays = Math.round((target - today) / (1000 * 60 * 60 * 24));
   if (diffDays < 0) {
+    const overdueDays = Math.abs(diffDays);
+    const severity =
+      overdueDays >= 8 ? "critical" : overdueDays >= 3 ? "warning" : "mild";
+    const severityLabel =
+      severity === "critical"
+        ? "高優先逾期"
+        : severity === "warning"
+        ? "中度逾期"
+        : "剛逾期";
     return {
       isOverdue: true,
       isTomorrow: false,
-      days: Math.abs(diffDays),
-      label: `已逾期 ${Math.abs(diffDays)} 天（截止日 ${deadlineStr}）`,
+      severity,
+      severityLabel,
+      days: overdueDays,
+      shortBadge: `已逾期 ${overdueDays} 天`,
+      label: `已逾期 ${overdueDays} 天（截止日 ${deadlineStr}）`,
     };
   }
   if (diffDays === 0) {
     return {
       isOverdue: false,
       isTomorrow: false,
+      severity: "today",
+      severityLabel: "今日到期",
       days: 0,
+      shortBadge: "今天結清",
       label: `今天就是結清日（${deadlineStr}）`,
     };
   }
@@ -142,14 +174,20 @@ function getDeadlineStatus(deadlineStr) {
     return {
       isOverdue: false,
       isTomorrow: true,
+      severity: "soon",
+      severityLabel: "明日到期",
       days: 1,
+      shortBadge: "剩 1 天",
       label: `明天就是結清日！（截止日 ${deadlineStr}）`,
     };
   }
   return {
     isOverdue: false,
     isTomorrow: false,
+    severity: "normal",
+    severityLabel: "期限內",
     days: diffDays,
+    shortBadge: `剩 ${diffDays} 天`,
     label: `距離結清日還有 ${diffDays} 天（${deadlineStr}）`,
   };
 }
@@ -455,6 +493,39 @@ export default function App() {
     }
   }
 
+  async function handleSaveDeadline(nextDeadline, successLabel) {
+    if (!activeGroup || savingDeadline) return;
+    setSavingDeadline(true);
+    try {
+      await updateGroupDeadline({
+        groupId: activeGroup.id,
+        settlementDeadline: nextDeadline,
+      });
+      setDeadlineInput(nextDeadline);
+      setActiveGroup((prev) => ({
+        ...prev,
+        settlementDeadline: nextDeadline,
+      }));
+      setGroups((prev) =>
+        prev.map((g) =>
+          g.id === activeGroup.id
+            ? { ...g, settlementDeadline: nextDeadline }
+            : g
+        )
+      );
+      setActionMsg(
+        successLabel ||
+          (nextDeadline
+            ? `已設定結清期限為 ${nextDeadline}`
+            : "已清除結清期限")
+      );
+    } catch (err) {
+      setActionMsg(err.message || "更新結清期限失敗");
+    } finally {
+      setSavingDeadline(false);
+    }
+  }
+
   async function handleDeleteExpense(exp) {
     if (!activeGroup || !user || !exp?.id) return;
     const confirmed = window.confirm(
@@ -641,9 +712,30 @@ export default function App() {
     [myGroupBalance]
   );
 
-  const transfers = useMemo(
-    () => (activeGroup ? calculateSuggestedTransfers(balances) : []),
-    [activeGroup, balances]
+  const deadlineStatus = useMemo(
+    () => getDeadlineStatus(activeGroup?.settlementDeadline),
+    [activeGroup?.settlementDeadline]
+  );
+
+  const transfers = useMemo(() => {
+    if (!activeGroup) return [];
+    const list = calculateSuggestedTransfers(balances);
+    if (deadlineStatus?.isOverdue) {
+      return [...list].sort(
+        (a, b) => toSafeNumber(b.amount) - toSafeNumber(a.amount)
+      );
+    }
+    return list;
+  }, [activeGroup, balances, deadlineStatus]);
+
+  const totalUnsettledAmount = useMemo(
+    () =>
+      Number(
+        transfers
+          .reduce((sum, t) => sum + toSafeNumber(t.amount), 0)
+          .toFixed(2)
+      ),
+    [transfers]
   );
 
   const maxAbsNet = useMemo(() => {
@@ -654,16 +746,45 @@ export default function App() {
     return maxVal > 0 ? maxVal : 1;
   }, [balances]);
 
-  const deadlineStatus = useMemo(
-    () => getDeadlineStatus(activeGroup?.settlementDeadline),
-    [activeGroup?.settlementDeadline]
-  );
-
   const effectiveRate = useMemo(() => {
     if (expenseCurrency === "TWD") return 1;
     const r = Number(exchangeRateInput);
     return Number.isFinite(r) && r > 0 ? r : 0;
   }, [expenseCurrency, exchangeRateInput]);
+
+  function buildAllRemindersText() {
+    if (!activeGroup || transfers.length === 0) return "";
+    const headerParts = [`【分帳催款清單】${activeGroup.name}`];
+    if (activeGroup.settlementDeadline) {
+      headerParts.push(
+        `截止日：${activeGroup.settlementDeadline}${
+          deadlineStatus?.isOverdue
+            ? `（已逾期 ${deadlineStatus.days} 天・${deadlineStatus.severityLabel}）`
+            : deadlineStatus?.isTomorrow
+            ? "（明天到期）"
+            : ""
+        }`
+      );
+    }
+    headerParts.push(
+      `未結清：${transfers.length} 筆，共 ${formatNTD(totalUnsettledAmount)}`
+    );
+
+    const lines = transfers.map((t, idx) => {
+      const link = paymentMap[t.toUserId] || "";
+      const hasQr = Boolean(paymentImageMap[t.toUserId]);
+      const payInfo = link
+        ? `（收款：${link}${hasQr ? " + QR照" : ""}）`
+        : hasQr
+        ? "（已附收款 QR 照）"
+        : "";
+      return `${idx + 1}. ${t.fromUserName} → ${t.toUserName}：${formatNTD(
+        t.amount
+      )}${payInfo}`;
+    });
+
+    return `${headerParts.join("\n")}\n${lines.join("\n")}`;
+  }
 
   if (loading && !user) {
     return (
@@ -861,6 +982,9 @@ export default function App() {
                 const net = toSafeNumber(snap.myNet);
                 const isSettled = Math.abs(net) < 0.01;
                 const names = snap.memberNames || [];
+                const gDeadline = !isSettled
+                  ? getDeadlineStatus(g.settlementDeadline)
+                  : null;
 
                 return (
                   <div
@@ -876,6 +1000,19 @@ export default function App() {
                       }}
                     >
                       <span className="group-tag">#{g.inviteCode}</span>
+                      {gDeadline && (
+                        <span
+                          className="group-tag"
+                          style={{
+                            backgroundColor: gDeadline.isOverdue
+                              ? "rgba(220, 38, 38, 0.88)"
+                              : "rgba(15, 23, 42, 0.78)",
+                            color: gDeadline.isOverdue ? "#fecaca" : "#fde68a",
+                          }}
+                        >
+                          {gDeadline.shortBadge}
+                        </span>
+                      )}
                     </div>
                     <div style={{ padding: "1rem 1.1rem" }}>
                       <div style={{ fontWeight: 700, fontSize: "1.08rem" }}>
@@ -987,43 +1124,135 @@ export default function App() {
                     className="card-surface"
                     style={{
                       marginBottom: "1rem",
-                      borderColor: deadlineStatus.isOverdue
-                        ? "rgba(248, 113, 113, 0.6)"
-                        : "rgba(251, 191, 36, 0.45)",
-                      backgroundColor: deadlineStatus.isOverdue
-                        ? "rgba(248, 113, 113, 0.12)"
-                        : "rgba(251, 191, 36, 0.08)",
+                      borderColor:
+                        deadlineStatus.severity === "critical"
+                          ? "rgba(239, 68, 68, 0.7)"
+                          : deadlineStatus.isOverdue
+                          ? "rgba(248, 113, 113, 0.55)"
+                          : "rgba(251, 191, 36, 0.45)",
+                      backgroundColor:
+                        deadlineStatus.severity === "critical"
+                          ? "rgba(239, 68, 68, 0.14)"
+                          : deadlineStatus.isOverdue
+                          ? "rgba(248, 113, 113, 0.1)"
+                          : "rgba(251, 191, 36, 0.08)",
                       display: "flex",
                       justifyContent: "space-between",
                       alignItems: "center",
                       flexWrap: "wrap",
-                      gap: "0.6rem",
+                      gap: "0.65rem",
                     }}
                   >
-                    <span
+                    <div
                       style={{
-                        color: deadlineStatus.isOverdue
-                          ? "#fca5a5"
-                          : "#fde68a",
-                        fontWeight: 600,
-                        fontSize: "0.92rem",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "0.2rem",
                       }}
                     >
-                      {deadlineStatus.isOverdue
-                        ? "⚠️ 催繳提醒："
-                        : deadlineStatus.isTomorrow
-                        ? "⏰ 明日結清提醒："
-                        : "⏳ 結清期限："}
-                      {deadlineStatus.label}
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      style={{ padding: "0.3rem 0.65rem", fontSize: "0.82rem" }}
-                      onClick={() => setGroupSubTab("settle")}
+                      <span
+                        style={{
+                          color: deadlineStatus.isOverdue
+                            ? "#fca5a5"
+                            : "#fde68a",
+                          fontWeight: 700,
+                          fontSize: "0.94rem",
+                        }}
+                      >
+                        {deadlineStatus.isOverdue
+                          ? `⚠️ [${deadlineStatus.severityLabel}] `
+                          : deadlineStatus.isTomorrow
+                          ? "⏰ [明日到期] "
+                          : "⏳ [結清提醒] "}
+                        {deadlineStatus.label}
+                      </span>
+                      <span style={{ fontSize: "0.82rem", color: "#d1d5db" }}>
+                        尚有 {transfers.length} 筆轉帳未結清，合計{" "}
+                        <strong style={{ color: "#fbbf24" }}>
+                          {formatNTD(totalUnsettledAmount)}
+                        </strong>
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        gap: "0.45rem",
+                        flexWrap: "wrap",
+                      }}
                     >
-                      前往結算催款
-                    </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{
+                          padding: "0.3rem 0.65rem",
+                          fontSize: "0.8rem",
+                        }}
+                        disabled={savingDeadline}
+                        onClick={() => {
+                          const nextDate = addDaysToDateStr(
+                            activeGroup.settlementDeadline,
+                            3
+                          );
+                          handleSaveDeadline(
+                            nextDate,
+                            `已將結清期限順延 3 天至 ${nextDate}`
+                          );
+                        }}
+                      >
+                        順延 3 天
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{
+                          padding: "0.3rem 0.65rem",
+                          fontSize: "0.8rem",
+                        }}
+                        disabled={savingDeadline}
+                        onClick={() => {
+                          const nextDate = addDaysToDateStr(
+                            activeGroup.settlementDeadline,
+                            7
+                          );
+                          handleSaveDeadline(
+                            nextDate,
+                            `已將結清期限順延 7 天至 ${nextDate}`
+                          );
+                        }}
+                      >
+                        順延 7 天
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{
+                          padding: "0.3rem 0.65rem",
+                          fontSize: "0.8rem",
+                          color: "#fbbf24",
+                          borderColor: "rgba(251, 191, 36, 0.45)",
+                        }}
+                        onClick={() =>
+                          handleCopyText(
+                            buildAllRemindersText(),
+                            "已複製全體催款清單，可直接貼到 LINE 群組！"
+                          )
+                        }
+                      >
+                        複製催款清單
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        style={{
+                          padding: "0.3rem 0.65rem",
+                          fontSize: "0.8rem",
+                        }}
+                        onClick={() => setGroupSubTab("settle")}
+                      >
+                        前往結算催款
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -1830,19 +2059,62 @@ export default function App() {
                       marginBottom: "0.75rem",
                     }}
                   >
-                    <h3 style={{ margin: 0 }}>最佳化轉帳清單</h3>
-                    {deadlineStatus && transfers.length > 0 && (
-                      <span
-                        style={{
-                          fontSize: "0.8rem",
-                          color: deadlineStatus.isOverdue
-                            ? "#f87171"
-                            : "#fbbf24",
-                        }}
-                      >
-                        {deadlineStatus.label}
-                      </span>
-                    )}
+                    <h3 style={{ margin: 0 }}>
+                      最佳化轉帳清單
+                      {transfers.length > 0 && (
+                        <span
+                          style={{
+                            marginLeft: "0.45rem",
+                            fontSize: "0.82rem",
+                            fontWeight: 500,
+                            color: "#9ca3af",
+                          }}
+                        >
+                          （共 {formatNTD(totalUnsettledAmount)}）
+                        </span>
+                      )}
+                    </h3>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "0.45rem",
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      {deadlineStatus && transfers.length > 0 && (
+                        <span
+                          style={{
+                            fontSize: "0.8rem",
+                            color: deadlineStatus.isOverdue
+                              ? "#f87171"
+                              : "#fbbf24",
+                          }}
+                        >
+                          {deadlineStatus.label}
+                        </span>
+                      )}
+                      {transfers.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          style={{
+                            padding: "0.24rem 0.55rem",
+                            fontSize: "0.76rem",
+                            color: "#fbbf24",
+                            borderColor: "rgba(251, 191, 36, 0.45)",
+                          }}
+                          onClick={() =>
+                            handleCopyText(
+                              buildAllRemindersText(),
+                              "已複製全體催款清單！"
+                            )
+                          }
+                        >
+                          複製全體催款
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {transfers.length === 0 ? (
@@ -1881,9 +2153,12 @@ export default function App() {
                               padding: "0.75rem",
                               borderRadius: "10px",
                               backgroundColor: "#0f1115",
-                              border: deadlineStatus?.isOverdue
-                                ? "1px solid rgba(248,113,113,0.45)"
-                                : "1px solid #232730",
+                              border:
+                                deadlineStatus?.severity === "critical"
+                                  ? "1px solid rgba(239,68,68,0.6)"
+                                  : deadlineStatus?.isOverdue
+                                  ? "1px solid rgba(248,113,113,0.45)"
+                                  : "1px solid #232730",
                             }}
                           >
                             <div
@@ -1928,13 +2203,16 @@ export default function App() {
                                       fontSize: "0.75rem",
                                       fontWeight: 700,
                                       backgroundColor:
-                                        "rgba(248, 113, 113, 0.2)",
-                                      color: "#f87171",
+                                        deadlineStatus.severity === "critical"
+                                          ? "rgba(239, 68, 68, 0.26)"
+                                          : "rgba(248, 113, 113, 0.2)",
+                                      color: "#fca5a5",
                                       border:
                                         "1px solid rgba(248, 113, 113, 0.45)",
                                     }}
                                   >
-                                    已逾期 {deadlineStatus.days} 天
+                                    {deadlineStatus.shortBadge}・
+                                    {deadlineStatus.severityLabel}
                                   </span>
                                 )}
                                 {deadlineStatus?.isTomorrow && (
@@ -2200,7 +2478,7 @@ export default function App() {
                                       activeGroup.settlementDeadline
                                         ? `（結清期限：${activeGroup.settlementDeadline}${
                                             deadlineStatus?.isOverdue
-                                              ? "，已逾期"
+                                              ? `，已逾期 ${deadlineStatus.days} 天`
                                               : deadlineStatus?.isTomorrow
                                               ? "，明天到期"
                                               : ""
@@ -2444,6 +2722,9 @@ export default function App() {
                     }}
                   >
                     設定後，結清日前一天（或逾期未還款）會在總覽與結算頁顯示提醒標記。
+                    {deadlineStatus
+                      ? ` 目前狀態：${deadlineStatus.label}`
+                      : ""}
                   </div>
                   <div
                     style={{
@@ -2464,69 +2745,59 @@ export default function App() {
                       type="button"
                       className="btn btn-primary"
                       disabled={savingDeadline}
-                      onClick={async () => {
-                        setSavingDeadline(true);
-                        try {
-                          await updateGroupDeadline({
-                            groupId: activeGroup.id,
-                            settlementDeadline: deadlineInput,
-                          });
-                          setActiveGroup((prev) => ({
-                            ...prev,
-                            settlementDeadline: deadlineInput,
-                          }));
-                          setGroups((prev) =>
-                            prev.map((g) =>
-                              g.id === activeGroup.id
-                                ? { ...g, settlementDeadline: deadlineInput }
-                                : g
-                            )
-                          );
-                          setActionMsg(
-                            deadlineInput
-                              ? `已設定結清期限為 ${deadlineInput}`
-                              : "已清除結清期限"
-                          );
-                        } catch (err) {
-                          setActionMsg(err.message || "儲存結清期限失敗");
-                        } finally {
-                          setSavingDeadline(false);
-                        }
-                      }}
+                      onClick={() =>
+                        handleSaveDeadline(
+                          deadlineInput,
+                          deadlineInput
+                            ? `已設定結清期限為 ${deadlineInput}`
+                            : "已清除結清期限"
+                        )
+                      }
                     >
                       {savingDeadline ? "儲存中..." : "儲存期限"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={savingDeadline}
+                      onClick={() => {
+                        const nextDate = addDaysToDateStr(
+                          deadlineInput || activeGroup.settlementDeadline,
+                          3
+                        );
+                        handleSaveDeadline(
+                          nextDate,
+                          `已將結清期限順延 3 天至 ${nextDate}`
+                        );
+                      }}
+                    >
+                      ＋3 天
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={savingDeadline}
+                      onClick={() => {
+                        const nextDate = addDaysToDateStr(
+                          deadlineInput || activeGroup.settlementDeadline,
+                          7
+                        );
+                        handleSaveDeadline(
+                          nextDate,
+                          `已將結清期限順延 7 天至 ${nextDate}`
+                        );
+                      }}
+                    >
+                      ＋7 天
                     </button>
                     {deadlineInput && (
                       <button
                         type="button"
                         className="btn btn-secondary"
                         disabled={savingDeadline}
-                        onClick={async () => {
-                          setSavingDeadline(true);
-                          try {
-                            await updateGroupDeadline({
-                              groupId: activeGroup.id,
-                              settlementDeadline: "",
-                            });
-                            setDeadlineInput("");
-                            setActiveGroup((prev) => ({
-                              ...prev,
-                              settlementDeadline: "",
-                            }));
-                            setGroups((prev) =>
-                              prev.map((g) =>
-                                g.id === activeGroup.id
-                                  ? { ...g, settlementDeadline: "" }
-                                  : g
-                              )
-                            );
-                            setActionMsg("已清除結清期限");
-                          } catch (err) {
-                            setActionMsg(err.message || "清除期限失敗");
-                          } finally {
-                            setSavingDeadline(false);
-                          }
-                        }}
+                        onClick={() =>
+                          handleSaveDeadline("", "已清除結清期限")
+                        }
                       >
                         清除
                       </button>
