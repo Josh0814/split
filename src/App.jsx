@@ -439,6 +439,7 @@ export default function App() {
               memberNames: mList.map((m) => m.displayName || "?"),
               myNet,
               transfers: groupTransfers,
+              settlements: stList,
               monthlyAmount: Number(monthlyAmount.toFixed(2)),
               monthlyCount,
               totalSpent: Number(totalSpent.toFixed(2)),
@@ -453,6 +454,7 @@ export default function App() {
               memberNames: [],
               myNet: 0,
               transfers: [],
+              settlements: [],
               monthlyAmount: 0,
               monthlyCount: 0,
               totalSpent: 0,
@@ -466,25 +468,24 @@ export default function App() {
     setGroupSnapshots(Object.fromEntries(entries));
   }
 
-  async function handleSettlePeerAcrossGroups(peer) {
+  async function handleReportTransferAcrossGroups(peer) {
     if (!user || !peer || settlingPeerKey) return;
     const relatedTransfers = peer.groupItems || [];
     if (relatedTransfers.length === 0) return;
 
     const confirmed = window.confirm(
-      `確定要將你與「${peer.peerName}」在 ${relatedTransfers.length} 筆跨群組帳目（淨額 ${
-        peer.net > 0
-          ? `${peer.peerName} 欠你 ${formatNTD(peer.net)}`
-          : peer.net < 0
-          ? `你欠 ${peer.peerName} ${formatNTD(Math.abs(peer.net))}`
-          : "已互相抵銷為 NT$ 0"
-      }）一併標記為已結清嗎？`
+      `確定要回報已轉帳給「${peer.peerName}」（涉及 ${
+        new Set(relatedTransfers.map((r) => r.groupId)).size
+      } 個群組、${relatedTransfers.length} 筆轉帳）嗎？送出後需由「${
+        peer.peerName
+      }」確認收款才會正式結清。`
     );
     if (!confirmed) return;
 
     setSettlingPeerKey(peer.peerKey);
     try {
       for (const item of relatedTransfers) {
+        if (item.pendingItem?.id) continue;
         await recordSettlement({
           groupId: item.groupId,
           fromUserId: item.fromUserId,
@@ -492,13 +493,67 @@ export default function App() {
           toUserId: item.toUserId,
           toUserName: item.toUserName,
           amount: item.amount,
-          status: "confirmed",
+          status: "pending_recipient",
         });
       }
 
       setActionMsg(
-        `已一併結清你與「${peer.peerName}」在 ${
+        `已送出與「${peer.peerName}」在 ${
           new Set(relatedTransfers.map((r) => r.groupId)).size
+        } 個群組的「我已轉帳（待確認）」，等待 ${peer.peerName} 確認收款！`
+      );
+      await loadGroupsAndStats(user.userId, user);
+      if (activeGroup) {
+        await openGroup(activeGroup, user, groupSubTab);
+      }
+    } catch (err) {
+      setActionMsg(err.message || "送出轉帳待確認失敗，請稍後再試");
+    } finally {
+      setSettlingPeerKey("");
+    }
+  }
+
+  async function handleConfirmPeerAcrossGroups(peer) {
+    if (!user || !peer || settlingPeerKey) return;
+    const pendingItems = (peer.groupItems || [])
+      .map((item) => item.pendingItem)
+      .filter((st) => st && st.id);
+
+    const confirmed = window.confirm(
+      `確定要確認收到「${peer.peerName}」在跨群組往來（${
+        peer.net > 0
+          ? `${peer.peerName} 欠你 ${formatNTD(peer.net)}`
+          : `涉及 ${
+              new Set((peer.groupItems || []).map((r) => r.groupId)).size
+            } 個群組`
+      }）的款項並標記為已結清嗎？`
+    );
+    if (!confirmed) return;
+
+    setSettlingPeerKey(peer.peerKey);
+    try {
+      for (const st of pendingItems) {
+        await confirmSettlement(st.id);
+      }
+
+      const confirmedPendingIds = new Set(pendingItems.map((st) => st.id));
+      for (const item of peer.groupItems || []) {
+        if (!item.pendingItem || !confirmedPendingIds.has(item.pendingItem.id)) {
+          await recordSettlement({
+            groupId: item.groupId,
+            fromUserId: item.fromUserId,
+            fromUserName: item.fromUserName,
+            toUserId: item.toUserId,
+            toUserName: item.toUserName,
+            amount: item.amount,
+            status: "confirmed",
+          });
+        }
+      }
+
+      setActionMsg(
+        `已確認並一併結清你與「${peer.peerName}」在 ${
+          new Set((peer.groupItems || []).map((r) => r.groupId)).size
         } 個群組的轉帳紀錄！`
       );
       await loadGroupsAndStats(user.userId, user);
@@ -506,7 +561,7 @@ export default function App() {
         await openGroup(activeGroup, user, groupSubTab);
       }
     } catch (err) {
-      setActionMsg(err.message || "批次結清失敗，請稍後再試");
+      setActionMsg(err.message || "確認結清失敗，請稍後再試");
     } finally {
       setSettlingPeerKey("");
     }
@@ -744,9 +799,28 @@ export default function App() {
       (myId && uid === myId) ||
       (myName && String(uname || "").trim() === myName);
 
+    const ensurePeer = (otherId, otherName) => {
+      const cleanName = otherName || otherId || "未知成員";
+      const peerKey = otherId || cleanName;
+      if (!peerMap.has(peerKey)) {
+        peerMap.set(peerKey, {
+          peerKey,
+          peerId: otherId || "",
+          peerName: cleanName,
+          net: 0,
+          groupItems: [],
+          pendingItems: [],
+          groupNames: new Set(),
+        });
+      }
+      return peerMap.get(peerKey);
+    };
+
     for (const g of groups) {
       const snap = groupSnapshots[g.id];
       const gTransfers = snap?.transfers || [];
+      const gSettlements = snap?.settlements || [];
+
       for (const t of gTransfers) {
         const amt = toSafeNumber(t.amount);
         if (amt <= 0.01) continue;
@@ -756,22 +830,16 @@ export default function App() {
         if (!fromIsMe && !toIsMe) continue;
 
         const otherId = fromIsMe ? t.toUserId : t.fromUserId;
-        const otherName =
-          (fromIsMe ? t.toUserName : t.fromUserName) || otherId || "未知成員";
-        const peerKey = otherId || otherName;
+        const otherName = fromIsMe ? t.toUserName : t.fromUserName;
+        const entry = ensurePeer(otherId, otherName);
 
-        if (!peerMap.has(peerKey)) {
-          peerMap.set(peerKey, {
-            peerKey,
-            peerId: otherId || "",
-            peerName: otherName,
-            net: 0,
-            groupItems: [],
-            groupNames: new Set(),
-          });
-        }
+        const matchedPending = gSettlements.find(
+          (st) =>
+            st.status === "pending_recipient" &&
+            st.fromUserId === t.fromUserId &&
+            st.toUserId === t.toUserId
+        );
 
-        const entry = peerMap.get(peerKey);
         entry.groupNames.add(g.name);
         entry.groupItems.push({
           groupId: g.id,
@@ -782,6 +850,7 @@ export default function App() {
           toUserName: t.toUserName,
           amount: amt,
           direction: fromIsMe ? "i_owe" : "owes_me",
+          pendingItem: matchedPending || null,
         });
 
         // net > 0 代表對方欠我；net < 0 代表我欠對方
@@ -791,26 +860,58 @@ export default function App() {
           entry.net = Number((entry.net + amt).toFixed(2));
         }
       }
+
+      for (const st of gSettlements) {
+        if (st.status !== "pending_recipient") continue;
+        const fromIsMe = isMe(st.fromUserId, st.fromUserName);
+        const toIsMe = isMe(st.toUserId, st.toUserName);
+        if (!fromIsMe && !toIsMe) continue;
+
+        const otherId = fromIsMe ? st.toUserId : st.fromUserId;
+        const otherName = fromIsMe ? st.toUserName : st.fromUserName;
+        const entry = ensurePeer(otherId, otherName);
+
+        entry.groupNames.add(g.name);
+        entry.pendingItems.push({
+          ...st,
+          groupId: g.id,
+          groupName: g.name,
+          reportedByMe: fromIsMe,
+          waitingMyConfirm: toIsMe,
+        });
+      }
     }
 
-    const peers = Array.from(peerMap.values()).map((p) => ({
-      ...p,
-      groupCount: p.groupNames.size,
-      groupListText: Array.from(p.groupNames).join("、"),
-    }));
+    const peers = Array.from(peerMap.values()).map((p) => {
+      const waitingMyConfirmCount = p.pendingItems.filter(
+        (item) => item.waitingMyConfirm
+      ).length;
+      const reportedByMeCount = p.pendingItems.filter(
+        (item) => item.reportedByMe
+      ).length;
+
+      return {
+        ...p,
+        groupCount: p.groupNames.size,
+        groupListText: Array.from(p.groupNames).join("、"),
+        hasPending: p.pendingItems.length > 0,
+        waitingMyConfirmCount,
+        reportedByMeCount,
+      };
+    });
 
     const oweOthers = peers
-      .filter((p) => p.net < -0.01)
+      .filter((p) => p.net < -0.01 || p.reportedByMeCount > 0)
       .sort((a, b) => Math.abs(b.net) - Math.abs(a.net));
     const othersOweMe = peers
-      .filter((p) => p.net > 0.01)
+      .filter((p) => p.net > 0.01 || p.waitingMyConfirmCount > 0)
       .sort((a, b) => b.net - a.net);
 
     const totalOweOthers = Number(
-      oweOthers.reduce((s, p) => s + Math.abs(p.net), 0).toFixed(2)
+      oweOthers.reduce((s, p) => s + Math.max(0, -p.net), 0).toFixed(2)
     );
     const totalOthersOweMe = Number(
-      othersOweMe.reduce((s, p) => s + p.net, 0).toFixed(2)
+      othersOweMe.reduce((s, p) => s + Math.max(0, p.net), 0).toFixed(2)
     );
 
     return {
@@ -1148,7 +1249,7 @@ export default function App() {
                       marginTop: "0.2rem",
                     }}
                   >
-                    自動彙整各群組往來：我欠每人多少 / 每人欠我多少；按下「一鍵結清」會將你與該對象在各共同群組的轉帳一併結清
+                    自動彙整各群組往來：可先回報「我已轉帳（待確認）」，再由收款方點擊「確認收到款項」一併結清
                   </div>
                 </div>
                 <div
@@ -1203,59 +1304,116 @@ export default function App() {
                           gap: "0.6rem",
                         }}
                       >
-                        {crossGroupSummary.oweOthers.map((p) => (
-                          <div
-                            key={p.peerKey}
-                            style={{
-                              padding: "0.7rem 0.8rem",
-                              borderRadius: "10px",
-                              backgroundColor: "#0f1115",
-                              border: "1px solid #232730",
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                              gap: "0.6rem",
-                              flexWrap: "wrap",
-                            }}
-                          >
-                            <div>
-                              <div style={{ fontWeight: 700 }}>
-                                欠 {p.peerName}{" "}
-                                <span
+                        {crossGroupSummary.oweOthers.map((p) => {
+                          const allAlreadyReported =
+                            p.groupItems.length > 0 &&
+                            p.groupItems.every((item) => item.pendingItem);
+
+                          return (
+                            <div
+                              key={p.peerKey}
+                              style={{
+                                padding: "0.7rem 0.8rem",
+                                borderRadius: "10px",
+                                backgroundColor: "#0f1115",
+                                border: "1px solid #232730",
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                gap: "0.6rem",
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <div>
+                                <div
                                   style={{
-                                    color: "#f0542c",
-                                    marginLeft: "0.25rem",
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: "0.4rem",
+                                    flexWrap: "wrap",
                                   }}
                                 >
-                                  {formatNTD(Math.abs(p.net))}
-                                </span>
+                                  <strong>
+                                    {p.net < -0.01
+                                      ? `欠 ${p.peerName}`
+                                      : `與 ${p.peerName}`}
+                                  </strong>
+                                  {p.net < -0.01 && (
+                                    <strong style={{ color: "#f0542c" }}>
+                                      {formatNTD(Math.abs(p.net))}
+                                    </strong>
+                                  )}
+                                  {p.reportedByMeCount > 0 && (
+                                    <span
+                                      style={{
+                                        padding: "0.1rem 0.45rem",
+                                        borderRadius: "999px",
+                                        fontSize: "0.73rem",
+                                        fontWeight: 700,
+                                        backgroundColor:
+                                          "rgba(59, 130, 246, 0.2)",
+                                        color: "#93c5fd",
+                                        border:
+                                          "1px solid rgba(59, 130, 246, 0.45)",
+                                      }}
+                                    >
+                                      待 {p.peerName} 確認（{p.reportedByMeCount}
+                                      ）
+                                    </span>
+                                  )}
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: "0.78rem",
+                                    color: "#9ca3af",
+                                    marginTop: "0.18rem",
+                                  }}
+                                >
+                                  涉及 {p.groupCount} 個群組：{p.groupListText}
+                                </div>
                               </div>
+
                               <div
                                 style={{
-                                  fontSize: "0.78rem",
-                                  color: "#9ca3af",
-                                  marginTop: "0.18rem",
+                                  display: "flex",
+                                  gap: "0.35rem",
+                                  flexWrap: "wrap",
                                 }}
                               >
-                                涉及 {p.groupCount} 個群組：{p.groupListText}
+                                {allAlreadyReported ? (
+                                  <span
+                                    style={{
+                                      fontSize: "0.78rem",
+                                      color: "#93c5fd",
+                                      padding: "0.25rem 0.4rem",
+                                    }}
+                                  >
+                                    已回報轉帳，等待確認
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    style={{
+                                      padding: "0.28rem 0.6rem",
+                                      fontSize: "0.78rem",
+                                      borderColor: "rgba(59, 130, 246, 0.5)",
+                                      color: "#93c5fd",
+                                    }}
+                                    disabled={settlingPeerKey === p.peerKey}
+                                    onClick={() =>
+                                      handleReportTransferAcrossGroups(p)
+                                    }
+                                  >
+                                    {settlingPeerKey === p.peerKey
+                                      ? "送出中..."
+                                      : "我已轉帳（待確認）"}
+                                  </button>
+                                )}
                               </div>
                             </div>
-                            <button
-                              type="button"
-                              className="btn btn-success"
-                              style={{
-                                padding: "0.3rem 0.65rem",
-                                fontSize: "0.8rem",
-                              }}
-                              disabled={settlingPeerKey === p.peerKey}
-                              onClick={() => handleSettlePeerAcrossGroups(p)}
-                            >
-                              {settlingPeerKey === p.peerKey
-                                ? "結清中..."
-                                : `一鍵結清（${p.groupItems.length}筆）`}
-                            </button>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -1296,7 +1454,9 @@ export default function App() {
                               padding: "0.7rem 0.8rem",
                               borderRadius: "10px",
                               backgroundColor: "#0f1115",
-                              border: "1px solid #232730",
+                              border: p.waitingMyConfirmCount > 0
+                                ? "1px solid rgba(59, 130, 246, 0.55)"
+                                : "1px solid #232730",
                               display: "flex",
                               justifyContent: "space-between",
                               alignItems: "center",
@@ -1305,16 +1465,40 @@ export default function App() {
                             }}
                           >
                             <div>
-                              <div style={{ fontWeight: 700 }}>
-                                {p.peerName} 欠我{" "}
-                                <span
-                                  style={{
-                                    color: "#22c58b",
-                                    marginLeft: "0.25rem",
-                                  }}
-                                >
-                                  {formatNTD(p.net)}
-                                </span>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: "0.4rem",
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <strong>{p.peerName}</strong>
+                                {p.net > 0.01 && (
+                                  <>
+                                    <span>欠我</span>
+                                    <strong style={{ color: "#22c58b" }}>
+                                      {formatNTD(p.net)}
+                                    </strong>
+                                  </>
+                                )}
+                                {p.waitingMyConfirmCount > 0 && (
+                                  <span
+                                    style={{
+                                      padding: "0.1rem 0.45rem",
+                                      borderRadius: "999px",
+                                      fontSize: "0.73rem",
+                                      fontWeight: 700,
+                                      backgroundColor:
+                                        "rgba(59, 130, 246, 0.2)",
+                                      color: "#93c5fd",
+                                      border:
+                                        "1px solid rgba(59, 130, 246, 0.45)",
+                                    }}
+                                  >
+                                    對方已回報轉帳（{p.waitingMyConfirmCount}）
+                                  </span>
+                                )}
                               </div>
                               <div
                                 style={{
@@ -1334,10 +1518,12 @@ export default function App() {
                                 fontSize: "0.8rem",
                               }}
                               disabled={settlingPeerKey === p.peerKey}
-                              onClick={() => handleSettlePeerAcrossGroups(p)}
+                              onClick={() => handleConfirmPeerAcrossGroups(p)}
                             >
                               {settlingPeerKey === p.peerKey
                                 ? "結清中..."
+                                : p.waitingMyConfirmCount > 0
+                                ? `確認收到款項（${p.groupItems.length}筆）`
                                 : `一鍵結清（${p.groupItems.length}筆）`}
                             </button>
                           </div>
