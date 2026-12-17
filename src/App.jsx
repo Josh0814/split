@@ -220,6 +220,7 @@ export default function App() {
   const [processingQr, setProcessingQr] = useState(false);
   const [deadlineInput, setDeadlineInput] = useState("");
   const [savingDeadline, setSavingDeadline] = useState(false);
+  const [settlingPeerKey, setSettlingPeerKey] = useState("");
   const [actionMsg, setActionMsg] = useState("");
   const [leavingGroup, setLeavingGroup] = useState(false);
 
@@ -381,10 +382,11 @@ export default function App() {
     setPaymentImageMap(imgMap);
   }
 
-  async function loadGroupsAndStats(userId) {
+  async function loadGroupsAndStats(userId, currentUserObj = user) {
     const list = await getUserGroups(userId);
     setGroups(list);
     const now = new Date();
+    const myName = currentUserObj?.displayName || "";
 
     const entries = await Promise.all(
       list.map(async (g) => {
@@ -396,7 +398,12 @@ export default function App() {
             getGroupSettlements(g.id),
           ]);
           const bal = calcBalances(mList, eList, spList, stList);
-          const myNet = toSafeNumber(bal.find((b) => b.userId === userId)?.net);
+          const myMember = bal.find(
+            (b) =>
+              b.userId === userId || (myName && b.displayName === myName)
+          );
+          const myNet = toSafeNumber(myMember?.net);
+          const groupTransfers = calculateSuggestedTransfers(bal);
 
           let monthlyCount = 0;
           const monthlyAmount = eList.reduce((sum, item) => {
@@ -431,6 +438,7 @@ export default function App() {
               memberCount: mList.length,
               memberNames: mList.map((m) => m.displayName || "?"),
               myNet,
+              transfers: groupTransfers,
               monthlyAmount: Number(monthlyAmount.toFixed(2)),
               monthlyCount,
               totalSpent: Number(totalSpent.toFixed(2)),
@@ -444,6 +452,7 @@ export default function App() {
               memberCount: 1,
               memberNames: [],
               myNet: 0,
+              transfers: [],
               monthlyAmount: 0,
               monthlyCount: 0,
               totalSpent: 0,
@@ -455,6 +464,52 @@ export default function App() {
     );
 
     setGroupSnapshots(Object.fromEntries(entries));
+  }
+
+  async function handleSettlePeerAcrossGroups(peer) {
+    if (!user || !peer || settlingPeerKey) return;
+    const relatedTransfers = peer.groupItems || [];
+    if (relatedTransfers.length === 0) return;
+
+    const confirmed = window.confirm(
+      `確定要將你與「${peer.peerName}」在 ${relatedTransfers.length} 筆跨群組帳目（淨額 ${
+        peer.net > 0
+          ? `${peer.peerName} 欠你 ${formatNTD(peer.net)}`
+          : peer.net < 0
+          ? `你欠 ${peer.peerName} ${formatNTD(Math.abs(peer.net))}`
+          : "已互相抵銷為 NT$ 0"
+      }）一併標記為已結清嗎？`
+    );
+    if (!confirmed) return;
+
+    setSettlingPeerKey(peer.peerKey);
+    try {
+      for (const item of relatedTransfers) {
+        await recordSettlement({
+          groupId: item.groupId,
+          fromUserId: item.fromUserId,
+          fromUserName: item.fromUserName,
+          toUserId: item.toUserId,
+          toUserName: item.toUserName,
+          amount: item.amount,
+          status: "confirmed",
+        });
+      }
+
+      setActionMsg(
+        `已一併結清你與「${peer.peerName}」在 ${
+          new Set(relatedTransfers.map((r) => r.groupId)).size
+        } 個群組的轉帳紀錄！`
+      );
+      await loadGroupsAndStats(user.userId, user);
+      if (activeGroup) {
+        await openGroup(activeGroup, user, groupSubTab);
+      }
+    } catch (err) {
+      setActionMsg(err.message || "批次結清失敗，請稍後再試");
+    } finally {
+      setSettlingPeerKey("");
+    }
   }
 
   async function openGroup(group, currentUser = user, targetTab = "overview") {
@@ -652,7 +707,7 @@ export default function App() {
                 inviteCode: pending,
                 user: mergedUser,
               });
-              await loadGroupsAndStats(mergedUser.userId);
+              await loadGroupsAndStats(mergedUser.userId, mergedUser);
               await openGroup(joined, mergedUser, "overview");
               setActionMsg(`已加入「${joined.name}」`);
               return;
@@ -660,7 +715,7 @@ export default function App() {
               setActionMsg(err.message || "加入群組失敗");
             }
           }
-          await loadGroupsAndStats(mergedUser.userId);
+          await loadGroupsAndStats(mergedUser.userId, mergedUser);
         }
       } catch (err) {
         setError(err.message || "登入發生錯誤");
@@ -669,6 +724,103 @@ export default function App() {
       }
     })();
   }, []);
+
+  const crossGroupSummary = useMemo(() => {
+    if (!user) {
+      return {
+        peers: [],
+        oweOthers: [],
+        othersOweMe: [],
+        totalOweOthers: 0,
+        totalOthersOweMe: 0,
+      };
+    }
+
+    const myId = user.userId || "";
+    const myName = (user.displayName || "").trim();
+    const peerMap = new Map();
+
+    const isMe = (uid, uname) =>
+      (myId && uid === myId) ||
+      (myName && String(uname || "").trim() === myName);
+
+    for (const g of groups) {
+      const snap = groupSnapshots[g.id];
+      const gTransfers = snap?.transfers || [];
+      for (const t of gTransfers) {
+        const amt = toSafeNumber(t.amount);
+        if (amt <= 0.01) continue;
+
+        const fromIsMe = isMe(t.fromUserId, t.fromUserName);
+        const toIsMe = isMe(t.toUserId, t.toUserName);
+        if (!fromIsMe && !toIsMe) continue;
+
+        const otherId = fromIsMe ? t.toUserId : t.fromUserId;
+        const otherName =
+          (fromIsMe ? t.toUserName : t.fromUserName) || otherId || "未知成員";
+        const peerKey = otherId || otherName;
+
+        if (!peerMap.has(peerKey)) {
+          peerMap.set(peerKey, {
+            peerKey,
+            peerId: otherId || "",
+            peerName: otherName,
+            net: 0,
+            groupItems: [],
+            groupNames: new Set(),
+          });
+        }
+
+        const entry = peerMap.get(peerKey);
+        entry.groupNames.add(g.name);
+        entry.groupItems.push({
+          groupId: g.id,
+          groupName: g.name,
+          fromUserId: t.fromUserId,
+          fromUserName: t.fromUserName,
+          toUserId: t.toUserId,
+          toUserName: t.toUserName,
+          amount: amt,
+          direction: fromIsMe ? "i_owe" : "owes_me",
+        });
+
+        // net > 0 代表對方欠我；net < 0 代表我欠對方
+        if (fromIsMe) {
+          entry.net = Number((entry.net - amt).toFixed(2));
+        } else {
+          entry.net = Number((entry.net + amt).toFixed(2));
+        }
+      }
+    }
+
+    const peers = Array.from(peerMap.values()).map((p) => ({
+      ...p,
+      groupCount: p.groupNames.size,
+      groupListText: Array.from(p.groupNames).join("、"),
+    }));
+
+    const oweOthers = peers
+      .filter((p) => p.net < -0.01)
+      .sort((a, b) => Math.abs(b.net) - Math.abs(a.net));
+    const othersOweMe = peers
+      .filter((p) => p.net > 0.01)
+      .sort((a, b) => b.net - a.net);
+
+    const totalOweOthers = Number(
+      oweOthers.reduce((s, p) => s + Math.abs(p.net), 0).toFixed(2)
+    );
+    const totalOthersOweMe = Number(
+      othersOweMe.reduce((s, p) => s + p.net, 0).toFixed(2)
+    );
+
+    return {
+      peers,
+      oweOthers,
+      othersOweMe,
+      totalOweOthers,
+      totalOthersOweMe,
+    };
+  }, [groups, groupSnapshots, user]);
 
   const overallStats = useMemo(() => {
     let toReceive = 0;
@@ -974,6 +1126,227 @@ export default function App() {
                 <div className="stat-label">本月記帳</div>
                 <div className="stat-value">{overallStats.monthlyCount} 筆</div>
               </div>
+            </div>
+
+            <div className="card-surface" style={{ marginBottom: "1.25rem" }}>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: "0.5rem",
+                  marginBottom: "0.9rem",
+                }}
+              >
+                <div>
+                  <h3 style={{ margin: 0 }}>全部群組總結算（跨群組抵銷）</h3>
+                  <div
+                    style={{
+                      fontSize: "0.83rem",
+                      color: "#9ca3af",
+                      marginTop: "0.2rem",
+                    }}
+                  >
+                    自動彙整各群組往來：我欠每人多少 / 每人欠我多少；按下「一鍵結清」會將你與該對象在各共同群組的轉帳一併結清
+                  </div>
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    gap: "0.85rem",
+                    fontSize: "0.86rem",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span style={{ color: "#f0542c", fontWeight: 700 }}>
+                    我欠別人：{formatNTD(crossGroupSummary.totalOweOthers)}
+                  </span>
+                  <span style={{ color: "#22c58b", fontWeight: 700 }}>
+                    別人欠我：{formatNTD(crossGroupSummary.totalOthersOweMe)}
+                  </span>
+                </div>
+              </div>
+
+              {crossGroupSummary.peers.length === 0 ? (
+                <p style={{ color: "#9ca3af", margin: 0, fontSize: "0.9rem" }}>
+                  目前所有群組帳目皆已打平，沒有跨群組未結清往來。
+                </p>
+              ) : (
+                <div className="two-col-grid">
+                  <div>
+                    <div
+                      style={{
+                        fontSize: "0.88rem",
+                        fontWeight: 700,
+                        color: "#f87171",
+                        marginBottom: "0.55rem",
+                      }}
+                    >
+                      我欠每人多少（{crossGroupSummary.oweOthers.length} 人）
+                    </div>
+                    {crossGroupSummary.oweOthers.length === 0 ? (
+                      <div
+                        style={{
+                          fontSize: "0.84rem",
+                          color: "#9ca3af",
+                          padding: "0.5rem 0",
+                        }}
+                      >
+                        目前沒有欠任何人款項
+                      </div>
+                    ) : (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "0.6rem",
+                        }}
+                      >
+                        {crossGroupSummary.oweOthers.map((p) => (
+                          <div
+                            key={p.peerKey}
+                            style={{
+                              padding: "0.7rem 0.8rem",
+                              borderRadius: "10px",
+                              backgroundColor: "#0f1115",
+                              border: "1px solid #232730",
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: "0.6rem",
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <div>
+                              <div style={{ fontWeight: 700 }}>
+                                欠 {p.peerName}{" "}
+                                <span
+                                  style={{
+                                    color: "#f0542c",
+                                    marginLeft: "0.25rem",
+                                  }}
+                                >
+                                  {formatNTD(Math.abs(p.net))}
+                                </span>
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: "0.78rem",
+                                  color: "#9ca3af",
+                                  marginTop: "0.18rem",
+                                }}
+                              >
+                                涉及 {p.groupCount} 個群組：{p.groupListText}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-success"
+                              style={{
+                                padding: "0.3rem 0.65rem",
+                                fontSize: "0.8rem",
+                              }}
+                              disabled={settlingPeerKey === p.peerKey}
+                              onClick={() => handleSettlePeerAcrossGroups(p)}
+                            >
+                              {settlingPeerKey === p.peerKey
+                                ? "結清中..."
+                                : `一鍵結清（${p.groupItems.length}筆）`}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <div
+                      style={{
+                        fontSize: "0.88rem",
+                        fontWeight: 700,
+                        color: "#34d399",
+                        marginBottom: "0.55rem",
+                      }}
+                    >
+                      每人欠我多少（{crossGroupSummary.othersOweMe.length} 人）
+                    </div>
+                    {crossGroupSummary.othersOweMe.length === 0 ? (
+                      <div
+                        style={{
+                          fontSize: "0.84rem",
+                          color: "#9ca3af",
+                          padding: "0.5rem 0",
+                        }}
+                      >
+                        目前沒有人欠你款項
+                      </div>
+                    ) : (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "0.6rem",
+                        }}
+                      >
+                        {crossGroupSummary.othersOweMe.map((p) => (
+                          <div
+                            key={p.peerKey}
+                            style={{
+                              padding: "0.7rem 0.8rem",
+                              borderRadius: "10px",
+                              backgroundColor: "#0f1115",
+                              border: "1px solid #232730",
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: "0.6rem",
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <div>
+                              <div style={{ fontWeight: 700 }}>
+                                {p.peerName} 欠我{" "}
+                                <span
+                                  style={{
+                                    color: "#22c58b",
+                                    marginLeft: "0.25rem",
+                                  }}
+                                >
+                                  {formatNTD(p.net)}
+                                </span>
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: "0.78rem",
+                                  color: "#9ca3af",
+                                  marginTop: "0.18rem",
+                                }}
+                              >
+                                涉及 {p.groupCount} 個群組：{p.groupListText}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-success"
+                              style={{
+                                padding: "0.3rem 0.65rem",
+                                fontSize: "0.8rem",
+                              }}
+                              disabled={settlingPeerKey === p.peerKey}
+                              onClick={() => handleSettlePeerAcrossGroups(p)}
+                            >
+                              {settlingPeerKey === p.peerKey
+                                ? "結清中..."
+                                : `一鍵結清（${p.groupItems.length}筆）`}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="groups-grid">
