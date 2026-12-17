@@ -207,6 +207,7 @@ export default function App() {
   const [expenses, setExpenses] = useState([]);
   const [splitDetails, setSplitDetails] = useState([]);
   const [settlements, setSettlements] = useState([]);
+  const [expandedExpenseIds, setExpandedExpenseIds] = useState([]);
 
   const [modalMode, setModalMode] = useState(null);
   const [previewQrData, setPreviewQrData] = useState(null);
@@ -269,6 +270,60 @@ export default function App() {
       if (byName) return byName.userId || byName.id;
     }
     return rawId || rawName || "";
+  }
+
+  function getMemberDisplayName(memberList, rawId, rawName) {
+    if (rawName) return rawName;
+    if (rawId) {
+      const found = memberList.find(
+        (m) => m.userId === rawId || m.id === rawId
+      );
+      if (found?.displayName) return found.displayName;
+    }
+    return rawId || "未知成員";
+  }
+
+  function getExpenseBreakdowns(exp) {
+    if (!exp) return [];
+    const totalAmt = toSafeNumber(exp.amount);
+    const relatedSplits = splitDetails.filter(
+      (s) => s.expenseId && exp.id && s.expenseId === exp.id
+    );
+
+    if (relatedSplits.length > 0) {
+      return relatedSplits.map((s, idx) => ({
+        key: s.id || `${exp.id}_${s.userId || idx}`,
+        userId: s.userId || "",
+        name: getMemberDisplayName(members, s.userId, s.displayName),
+        owedAmount: Number(toSafeNumber(s.owedAmount).toFixed(2)),
+      }));
+    }
+
+    const rawParticipants =
+      Array.isArray(exp.participantIds) && exp.participantIds.length > 0
+        ? exp.participantIds
+        : members.map((m) => m.userId || m.id);
+
+    const resolvedParticipants = rawParticipants
+      .map((pid) => resolveMemberKey(members, pid, ""))
+      .filter(Boolean);
+
+    if (resolvedParticipants.length === 0) return [];
+    const eachShare = Number((totalAmt / resolvedParticipants.length).toFixed(2));
+
+    return resolvedParticipants.map((uid, idx) => ({
+      key: `${exp.id}_${uid}_${idx}`,
+      userId: uid,
+      name: getMemberDisplayName(members, uid, ""),
+      owedAmount: eachShare,
+    }));
+  }
+
+  function toggleExpenseExpand(expId) {
+    if (!expId) return;
+    setExpandedExpenseIds((prev) =>
+      prev.includes(expId) ? prev.filter((id) => id !== expId) : [...prev, expId]
+    );
   }
 
   function calcBalances(memberList, expenseList, splitList, settlementList) {
@@ -572,6 +627,7 @@ export default function App() {
     setDeadlineInput(group.settlementDeadline || "");
     setGroupSubTab(targetTab);
     setShowAddExpense(false);
+    setExpandedExpenseIds([]);
     setExpenses([]);
     setMembers([]);
     setPaymentMap({});
@@ -853,7 +909,6 @@ export default function App() {
           pendingItem: matchedPending || null,
         });
 
-        // net > 0 代表對方欠我；net < 0 代表我欠對方
         if (fromIsMe) {
           entry.net = Number((entry.net - amt).toFixed(2));
         } else {
@@ -1454,9 +1509,10 @@ export default function App() {
                               padding: "0.7rem 0.8rem",
                               borderRadius: "10px",
                               backgroundColor: "#0f1115",
-                              border: p.waitingMyConfirmCount > 0
-                                ? "1px solid rgba(59, 130, 246, 0.55)"
-                                : "1px solid #232730",
+                              border:
+                                p.waitingMyConfirmCount > 0
+                                  ? "1px solid rgba(59, 130, 246, 0.55)"
+                                  : "1px solid #232730",
                               display: "flex",
                               justifyContent: "space-between",
                               alignItems: "center",
@@ -2556,49 +2612,144 @@ export default function App() {
 
                 {expenses.map((exp) => {
                   const createdText = formatExpenseDateTime(exp.createdAt);
+                  const isExpanded =
+                    Boolean(exp.id) && expandedExpenseIds.includes(exp.id);
+                  const isExactSplit = exp.splitType === "exact";
+                  const breakdowns = isExpanded ? getExpenseBreakdowns(exp) : [];
+
                   return (
-                    <div
-                      key={exp.id}
-                      className="card-surface"
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: "0.75rem",
-                      }}
-                    >
-                      <div>
-                        <strong>{exp.title}</strong>
-                        <div style={{ fontSize: "0.85rem", color: "#9ca3af" }}>
-                          {exp.paidByName} 付款 ・{" "}
-                          {exp.splitType === "exact"
-                            ? `${exp.participantIds?.length || 0} 人各別分攤`
-                            : `${exp.participantIds?.length || 0} 人平分`}
-                          {createdText ? ` ・ ${createdText}` : ""}
-                        </div>
-                      </div>
+                    <div key={exp.id} className="card-surface">
                       <div
                         style={{
                           display: "flex",
+                          justifyContent: "space-between",
                           alignItems: "center",
                           gap: "0.75rem",
                         }}
                       >
-                        <strong>{formatNTD(exp.amount)}</strong>
-                        <button
-                          type="button"
-                          className="btn btn-secondary"
-                          style={{
-                            padding: "0.3rem 0.65rem",
-                            fontSize: "0.82rem",
-                            color: "#f87171",
-                            borderColor: "rgba(248,113,113,0.35)",
-                          }}
-                          onClick={() => handleDeleteExpense(exp)}
+                        <div
+                          style={{ cursor: "pointer", flex: 1 }}
+                          onClick={() => toggleExpenseExpand(exp.id)}
                         >
-                          刪除
-                        </button>
+                          <strong>{exp.title}</strong>
+                          <div style={{ fontSize: "0.85rem", color: "#9ca3af" }}>
+                            {exp.paidByName} 付款 ・{" "}
+                            {isExactSplit
+                              ? `${exp.participantIds?.length || 0} 人各別分攤`
+                              : `${exp.participantIds?.length || 0} 人平分`}
+                            {createdText ? ` ・ ${createdText}` : ""}
+                          </div>
+                        </div>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: "0.55rem",
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <strong>{formatNTD(exp.amount)}</strong>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            style={{
+                              padding: "0.3rem 0.65rem",
+                              fontSize: "0.82rem",
+                            }}
+                            onClick={() => toggleExpenseExpand(exp.id)}
+                          >
+                            {isExpanded ? "收起 ▴" : "明細 ▾"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            style={{
+                              padding: "0.3rem 0.65rem",
+                              fontSize: "0.82rem",
+                              color: "#f87171",
+                              borderColor: "rgba(248,113,113,0.35)",
+                            }}
+                            onClick={() => handleDeleteExpense(exp)}
+                          >
+                            刪除
+                          </button>
+                        </div>
                       </div>
+
+                      {isExpanded && (
+                        <div
+                          style={{
+                            marginTop: "0.75rem",
+                            paddingTop: "0.75rem",
+                            borderTop: "1px dashed #232730",
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                              gap: "0.4rem",
+                              fontSize: "0.82rem",
+                              color: "#9ca3af",
+                              marginBottom: "0.55rem",
+                            }}
+                          >
+                            <span>
+                              分攤方式：
+                              <strong style={{ color: "#e5e7eb" }}>
+                                {isExactSplit ? "個別分攤" : "平均分攤"}
+                              </strong>{" "}
+                              ・ 先墊付者：
+                              <strong style={{ color: "#6ee7b7" }}>
+                                {exp.paidByName}
+                              </strong>
+                            </span>
+                            <span>共 {breakdowns.length} 人分攤</span>
+                          </div>
+
+                          {breakdowns.length === 0 ? (
+                            <div
+                              style={{
+                                fontSize: "0.83rem",
+                                color: "#9ca3af",
+                              }}
+                            >
+                              查無參與分攤成員明細
+                            </div>
+                          ) : (
+                            <div
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: "0.4rem",
+                              }}
+                            >
+                              {breakdowns.map((item) => (
+                                <div
+                                  key={item.key}
+                                  style={{
+                                    display: "flex",
+                                    justifyContent: "space-between",
+                                    alignItems: "center",
+                                    padding: "0.45rem 0.65rem",
+                                    borderRadius: "8px",
+                                    backgroundColor: "#0f1115",
+                                    border: "1px solid #232730",
+                                    fontSize: "0.86rem",
+                                  }}
+                                >
+                                  <span>{item.name} 需付</span>
+                                  <strong style={{ color: "#fbbf24" }}>
+                                    {formatNTD(item.owedAmount)}
+                                  </strong>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
