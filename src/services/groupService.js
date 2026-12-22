@@ -179,7 +179,7 @@ export async function getGroupMembers(groupId) {
 }
 
 /**
- * 新增無 LINE 帳號的同行友人（Guest 成員）
+ * 新增無 LINE 帳號的同行友人（Guest 成員），並阻擋重複名稱 (BUG-06)
  */
 export async function addGuestMemberToGroup({ groupId, guestName }) {
   const trimmed = (guestName || "").trim();
@@ -187,7 +187,15 @@ export async function addGuestMemberToGroup({ groupId, guestName }) {
     throw new Error("缺少群組 ID。");
   }
   if (!trimmed) {
-    throw new Error("請輸入同行友人姓名。");
+    throw new Error("請輸入同行友人名稱。");
+  }
+
+  const existingMembers = await getGroupMembers(groupId);
+  const isDuplicate = existingMembers.some(
+    (m) => (m.displayName || "").trim().toLowerCase() === trimmed.toLowerCase()
+  );
+  if (isDuplicate) {
+    throw new Error(`群組中已有名為「${trimmed}」的成員，請加註區別。`);
   }
 
   const guestId = `guest_${Date.now()}_${Math.random()
@@ -252,4 +260,33 @@ export async function leaveGroup({ groupId, userId }) {
     snap.docs.forEach((d) => batch.delete(d.ref));
     await batch.commit();
   }
+}
+
+/**
+ * 刪除整個群組並清除其關聯的所有成員、帳目、分攤明細與結算紀錄 (BUG-04)
+ */
+export async function deleteGroup(groupId) {
+  if (!groupId) {
+    throw new Error("缺少群組 ID。");
+  }
+
+  const batch = writeBatch(db);
+  const collectionsToClean = [
+    "groupMembers",
+    "expenses",
+    "splitDetails",
+    "settlements",
+  ];
+
+  for (const colName of collectionsToClean) {
+    const snap = await getDocs(
+      query(collection(db, colName), where("groupId", "==", groupId))
+    );
+    snap.docs.forEach((d) => {
+      batch.delete(d.ref);
+    });
+  }
+
+  batch.delete(doc(db, "groups", groupId));
+  await batch.commit();
 }

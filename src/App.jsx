@@ -15,11 +15,13 @@ import {
   getGroupMembers,
   addGuestMemberToGroup,
   leaveGroup,
+  deleteGroup,
   updateGroupDeadline,
 } from "./services/groupService";
 import {
   addExpenseWithEqualSplit,
   addExpenseWithCustomSplit,
+  updateExpense,
   getGroupExpenses,
   getGroupSplitDetails,
   deleteExpense,
@@ -49,12 +51,21 @@ const COVER_PALETTES = [
 ];
 
 const AVATAR_COLORS = ["#f0542c", "#10b981", "#8b5cf6", "#f59e0b", "#3b82f6"];
+const MAX_EXPENSE_AMOUNT_TWD = 10_000_000;
 
 function toSafeNumber(val) {
   const num = Number(val);
   if (!Number.isFinite(num)) return 0;
-  if (Math.abs(num) > 999_999_999_999_999) return 0;
+  if (Math.abs(num) > MAX_EXPENSE_AMOUNT_TWD * 100) return 0;
   return num;
+}
+
+function toCents(val) {
+  return Math.round(toSafeNumber(val) * 100);
+}
+
+function fromCents(cents) {
+  return Number((cents / 100).toFixed(2));
 }
 
 function formatNTD(val) {
@@ -132,6 +143,14 @@ function addDaysToDateStr(baseDateStr, addDays) {
   return `${y}-${m}-${d}`;
 }
 
+function getTodayDateStr() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
 function getDeadlineStatus(deadlineStr) {
   if (!deadlineStr) return null;
   const today = new Date();
@@ -193,6 +212,14 @@ function getDeadlineStatus(deadlineStr) {
   };
 }
 
+function parseExpenseCategoryAndTitle(rawTitle = "") {
+  const match = String(rawTitle).match(/^\[([^\]]+)\]\s*(.*)$/);
+  if (match) {
+    return { category: match[1], title: match[2] };
+  }
+  return { category: "餐飲", title: String(rawTitle) };
+}
+
 export default function App() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -213,10 +240,16 @@ export default function App() {
   const [modalMode, setModalMode] = useState(null);
   const [previewQrData, setPreviewQrData] = useState(null);
   const [showAddExpense, setShowAddExpense] = useState(false);
+  const [editingExpenseId, setEditingExpenseId] = useState(null);
+
   const [groupName, setGroupName] = useState("");
   const [groupDesc, setGroupDesc] = useState("");
   const [inviteCodeInput, setInviteCodeInput] = useState("");
   const [guestNameInput, setGuestNameInput] = useState("");
+  const [guestError, setGuestError] = useState("");
+  const [modalError, setModalError] = useState("");
+  const [expenseFormError, setExpenseFormError] = useState("");
+
   const [paymentLinkInput, setPaymentLinkInput] = useState("");
   const [paymentQrInput, setPaymentQrInput] = useState("");
   const [processingQr, setProcessingQr] = useState(false);
@@ -225,6 +258,7 @@ export default function App() {
   const [settlingPeerKey, setSettlingPeerKey] = useState("");
   const [actionMsg, setActionMsg] = useState("");
   const [leavingGroup, setLeavingGroup] = useState(false);
+  const [deletingGroup, setDeletingGroup] = useState(false);
 
   const [expenseTitle, setExpenseTitle] = useState("");
   const [expenseAmount, setExpenseAmount] = useState("");
@@ -239,6 +273,22 @@ export default function App() {
   const [selectedParticipantIds, setSelectedParticipantIds] = useState([]);
   const [splitMode, setSplitMode] = useState("equal");
   const [customAmounts, setCustomAmounts] = useState({});
+
+  // BUG-12: 按 Esc 關閉彈窗
+  useEffect(() => {
+    function handleKeyDown(e) {
+      if (e.key === "Escape") {
+        if (previewQrData) {
+          setPreviewQrData(null);
+        } else if (modalMode) {
+          setModalMode(null);
+          setModalError("");
+        }
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [modalMode, previewQrData]);
 
   async function refreshExchangeRates(selectedCode = expenseCurrency) {
     const res = await fetchRatesToTwd();
@@ -257,6 +307,59 @@ export default function App() {
       const rate = rateTable[nextCode] || 1;
       setExchangeRateInput(String(rate));
     }
+  }
+
+  function resetExpenseForm() {
+    setEditingExpenseId(null);
+    setExpenseTitle("");
+    setExpenseAmount("");
+    setExpenseCategory("餐飲");
+    setExpenseCurrency("TWD");
+    setExchangeRateInput("1");
+    setSplitMode("equal");
+    setCustomAmounts({});
+    setExpenseFormError("");
+    setPaidByUserId(
+      members.find((m) => m.userId === user?.userId)?.userId ||
+        members[0]?.userId ||
+        ""
+    );
+    setSelectedParticipantIds(members.map((m) => m.userId || m.id));
+  }
+
+  function startEditExpense(exp) {
+    if (!exp) return;
+    const { category, title } = parseExpenseCategoryAndTitle(exp.title);
+    setEditingExpenseId(exp.id);
+    setExpenseCategory(category);
+    setExpenseTitle(title);
+    setExpenseAmount(String(exp.amount ?? ""));
+    setExpenseCurrency("TWD");
+    setExchangeRateInput("1");
+    setPaidByUserId(exp.paidBy || exp.payerId || "");
+    setExpenseFormError("");
+
+    const relatedSplits = splitDetails.filter((s) => s.expenseId === exp.id);
+    if (exp.splitType === "exact" && relatedSplits.length > 0) {
+      setSplitMode("exact");
+      const nextCustom = {};
+      relatedSplits.forEach((s) => {
+        nextCustom[s.userId] = String(s.owedAmount ?? "");
+      });
+      setCustomAmounts(nextCustom);
+      setSelectedParticipantIds(relatedSplits.map((s) => s.userId));
+    } else {
+      setSplitMode("equal");
+      setCustomAmounts({});
+      setSelectedParticipantIds(
+        Array.isArray(exp.participantIds) && exp.participantIds.length > 0
+          ? exp.participantIds
+          : members.map((m) => m.userId || m.id)
+      );
+    }
+
+    setShowAddExpense(true);
+    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
   function resolveMemberKey(memberList, rawId, rawName) {
@@ -296,7 +399,7 @@ export default function App() {
         key: s.id || `${exp.id}_${s.userId || idx}`,
         userId: s.userId || "",
         name: getMemberDisplayName(members, s.userId, s.displayName),
-        owedAmount: Number(toSafeNumber(s.owedAmount).toFixed(2)),
+        owedAmount: fromCents(toCents(s.owedAmount)),
       }));
     }
 
@@ -310,13 +413,15 @@ export default function App() {
       .filter(Boolean);
 
     if (resolvedParticipants.length === 0) return [];
-    const eachShare = Number((totalAmt / resolvedParticipants.length).toFixed(2));
+    const totalCents = toCents(totalAmt);
+    const baseCents = Math.floor(totalCents / resolvedParticipants.length);
+    const remCents = totalCents - baseCents * resolvedParticipants.length;
 
     return resolvedParticipants.map((uid, idx) => ({
       key: `${exp.id}_${uid}_${idx}`,
       userId: uid,
       name: getMemberDisplayName(members, uid, ""),
-      owedAmount: eachShare,
+      owedAmount: fromCents(baseCents + (idx === 0 ? remCents : 0)),
     }));
   }
 
@@ -327,10 +432,11 @@ export default function App() {
     );
   }
 
+  // BUG-07: 以整數「分」計算避免浮點精度殘差
   function calcBalances(memberList, expenseList, splitList, settlementList) {
-    const paid = {};
-    const owed = {};
-    const settled = {};
+    const paidCents = {};
+    const owedCents = {};
+    const settledCents = {};
 
     const validExpenseIds = new Set(
       expenseList.map((e) => e.id).filter(Boolean)
@@ -345,14 +451,14 @@ export default function App() {
     );
 
     for (const e of expenseList) {
-      const amt = toSafeNumber(e.amount);
+      const amtCents = toCents(e.amount);
       const payerKey = resolveMemberKey(
         memberList,
         e.paidBy || e.payerId,
         e.paidByName || e.payerName
       );
       if (payerKey) {
-        paid[payerKey] = (paid[payerKey] || 0) + amt;
+        paidCents[payerKey] = (paidCents[payerKey] || 0) + amtCents;
       }
 
       if (!e.id || !expenseIdsWithSplit.has(e.id)) {
@@ -365,10 +471,12 @@ export default function App() {
           .filter(Boolean);
 
         if (resolvedParticipants.length > 0) {
-          const share = amt / resolvedParticipants.length;
-          for (const uid of resolvedParticipants) {
-            owed[uid] = (owed[uid] || 0) + share;
-          }
+          const baseShare = Math.floor(amtCents / resolvedParticipants.length);
+          const rem = amtCents - baseShare * resolvedParticipants.length;
+          resolvedParticipants.forEach((uid, idx) => {
+            owedCents[uid] =
+              (owedCents[uid] || 0) + baseShare + (idx === 0 ? rem : 0);
+          });
         }
       }
     }
@@ -376,30 +484,36 @@ export default function App() {
     for (const s of validSplitList) {
       const uid = resolveMemberKey(memberList, s.userId, s.displayName);
       if (uid) {
-        owed[uid] = (owed[uid] || 0) + toSafeNumber(s.owedAmount);
+        owedCents[uid] = (owedCents[uid] || 0) + toCents(s.owedAmount);
       }
     }
 
     for (const st of settlementList) {
       if (st.status === "confirmed") {
-        const a = toSafeNumber(st.amount);
+        const aCents = toCents(st.amount);
         const fromKey = resolveMemberKey(
           memberList,
           st.fromUserId,
           st.fromUserName
         );
         const toKey = resolveMemberKey(memberList, st.toUserId, st.toUserName);
-        if (fromKey) settled[fromKey] = (settled[fromKey] || 0) + a;
-        if (toKey) settled[toKey] = (settled[toKey] || 0) - a;
+        if (fromKey) settledCents[fromKey] = (settledCents[fromKey] || 0) + aCents;
+        if (toKey) settledCents[toKey] = (settledCents[toKey] || 0) - aCents;
       }
     }
 
     return memberList.map((m) => {
       const key = m.userId || m.id;
-      const p = Number((paid[key] || 0).toFixed(2));
-      const o = Number((owed[key] || 0).toFixed(2));
-      const net = Number((p - o + (settled[key] || 0)).toFixed(2));
-      return { ...m, userId: key, paid: p, owed: o, net };
+      const pCents = paidCents[key] || 0;
+      const oCents = owedCents[key] || 0;
+      const netCents = pCents - oCents + (settledCents[key] || 0);
+      return {
+        ...m,
+        userId: key,
+        paid: fromCents(pCents),
+        owed: fromCents(oCents),
+        net: fromCents(netCents),
+      };
     });
   }
 
@@ -462,8 +576,8 @@ export default function App() {
           const groupTransfers = calculateSuggestedTransfers(bal);
 
           let monthlyCount = 0;
-          const monthlyAmount = eList.reduce((sum, item) => {
-            const amt = toSafeNumber(item.amount);
+          const monthlyAmountCents = eList.reduce((sum, item) => {
+            const c = toCents(item.amount);
             const dt = item.createdAt?.toDate
               ? item.createdAt.toDate()
               : item.createdAt
@@ -471,20 +585,20 @@ export default function App() {
               : null;
             if (!dt || Number.isNaN(dt.getTime())) {
               monthlyCount += 1;
-              return sum + amt;
+              return sum + c;
             }
             if (
               dt.getFullYear() === now.getFullYear() &&
               dt.getMonth() === now.getMonth()
             ) {
               monthlyCount += 1;
-              return sum + amt;
+              return sum + c;
             }
             return sum;
           }, 0);
 
-          const totalSpent = eList.reduce(
-            (sum, item) => sum + toSafeNumber(item.amount),
+          const totalSpentCents = eList.reduce(
+            (sum, item) => sum + toCents(item.amount),
             0
           );
 
@@ -496,9 +610,9 @@ export default function App() {
               myNet,
               transfers: groupTransfers,
               settlements: stList,
-              monthlyAmount: Number(monthlyAmount.toFixed(2)),
+              monthlyAmount: fromCents(monthlyAmountCents),
               monthlyCount,
-              totalSpent: Number(totalSpent.toFixed(2)),
+              totalSpent: fromCents(totalSpentCents),
               expenseCount: eList.length,
             },
           ];
@@ -628,6 +742,9 @@ export default function App() {
     setDeadlineInput(group.settlementDeadline || "");
     setGroupSubTab(targetTab);
     setShowAddExpense(false);
+    setEditingExpenseId(null);
+    setExpenseFormError("");
+    setGuestError("");
     setExpandedExpenseIds([]);
     setExpenses([]);
     setMembers([]);
@@ -660,8 +777,17 @@ export default function App() {
     }
   }
 
+  // BUG-10: 過去的截止日期提醒確認
   async function handleSaveDeadline(nextDeadline, successLabel) {
     if (!activeGroup || savingDeadline) return;
+
+    if (nextDeadline && nextDeadline < getTodayDateStr()) {
+      const proceed = window.confirm(
+        `你選擇的截止日期（${nextDeadline}）早於今天，儲存後會立即標示為逾期。確定要儲存嗎？`
+      );
+      if (!proceed) return;
+    }
+
     setSavingDeadline(true);
     try {
       await updateGroupDeadline({
@@ -702,6 +828,10 @@ export default function App() {
 
     try {
       await deleteExpense(exp.id);
+      if (editingExpenseId === exp.id) {
+        resetExpenseForm();
+        setShowAddExpense(false);
+      }
       setActionMsg(`已刪除帳目「${exp.title}」`);
       await openGroup(activeGroup, user, "expenses");
       await loadGroupsAndStats(user.userId);
@@ -756,6 +886,33 @@ export default function App() {
     }
   }
 
+  // BUG-04: 刪除整個群組
+  async function handleDeleteGroup() {
+    if (!activeGroup || !user || deletingGroup) return;
+
+    const confirmed = window.confirm(
+      `⚠️ 確定要「永久刪除」整個群組「${activeGroup.name}」嗎？\n此動作將一併刪除所有成員、帳目、分攤明細與結算紀錄，且無法復原！`
+    );
+    if (!confirmed) return;
+
+    setDeletingGroup(true);
+    try {
+      const deletedName = activeGroup.name;
+      await deleteGroup(activeGroup.id);
+      setActiveGroup(null);
+      setMembers([]);
+      setExpenses([]);
+      setSplitDetails([]);
+      setSettlements([]);
+      await loadGroupsAndStats(user.userId);
+      setActionMsg(`已永久刪除群組「${deletedName}」及其所有資料`);
+    } catch (err) {
+      setActionMsg(err.message || "刪除群組失敗，請稍後再試");
+    } finally {
+      setDeletingGroup(false);
+    }
+  }
+
   async function handleCopyText(text, successMsg) {
     try {
       if (navigator.clipboard?.writeText) {
@@ -791,28 +948,6 @@ export default function App() {
         }
 
         const u = await initLiffAndGetUser();
-        const cleanUrl = new URL(window.location.href);
-        const sensitiveParams = [
-          "code",
-          "state",
-          "liffClientId",
-          "liffRedirectUri",
-          "liff.state",
-        ];
-        let hasSensitiveParam = false;
-        sensitiveParams.forEach((param) => {
-          if (cleanUrl.searchParams.has(param)) {
-            cleanUrl.searchParams.delete(param);
-            hasSensitiveParam = true;
-          }
-        });
-        if (hasSensitiveParam) {
-          window.history.replaceState(
-            {},
-            document.title,
-            cleanUrl.pathname + cleanUrl.search + cleanUrl.hash
-          );
-        }
         if (u) {
           let mergedUser = { ...u };
           try {
@@ -859,6 +994,7 @@ export default function App() {
     })();
   }, []);
 
+  // BUG-03: 跨群組清單只列實際有淨額的對象，且筆數統一對齊 groupItems
   const crossGroupSummary = useMemo(() => {
     if (!user) {
       return {
@@ -886,7 +1022,7 @@ export default function App() {
           peerKey,
           peerId: otherId || "",
           peerName: cleanName,
-          net: 0,
+          netCents: 0,
           groupItems: [],
           pendingItems: [],
           groupNames: new Set(),
@@ -901,8 +1037,8 @@ export default function App() {
       const gSettlements = snap?.settlements || [];
 
       for (const t of gTransfers) {
-        const amt = toSafeNumber(t.amount);
-        if (amt <= 0.01) continue;
+        const amtCents = toCents(t.amount);
+        if (amtCents <= 1) continue;
 
         const fromIsMe = isMe(t.fromUserId, t.fromUserName);
         const toIsMe = isMe(t.toUserId, t.toUserName);
@@ -927,52 +1063,33 @@ export default function App() {
           fromUserName: t.fromUserName,
           toUserId: t.toUserId,
           toUserName: t.toUserName,
-          amount: amt,
+          amount: fromCents(amtCents),
           direction: fromIsMe ? "i_owe" : "owes_me",
           pendingItem: matchedPending || null,
         });
 
         if (fromIsMe) {
-          entry.net = Number((entry.net - amt).toFixed(2));
+          entry.netCents -= amtCents;
         } else {
-          entry.net = Number((entry.net + amt).toFixed(2));
+          entry.netCents += amtCents;
         }
-      }
-
-      for (const st of gSettlements) {
-        if (st.status !== "pending_recipient") continue;
-        const fromIsMe = isMe(st.fromUserId, st.fromUserName);
-        const toIsMe = isMe(st.toUserId, st.toUserName);
-        if (!fromIsMe && !toIsMe) continue;
-
-        const otherId = fromIsMe ? st.toUserId : st.fromUserId;
-        const otherName = fromIsMe ? st.toUserName : st.fromUserName;
-        const entry = ensurePeer(otherId, otherName);
-
-        entry.groupNames.add(g.name);
-        entry.pendingItems.push({
-          ...st,
-          groupId: g.id,
-          groupName: g.name,
-          reportedByMe: fromIsMe,
-          waitingMyConfirm: toIsMe,
-        });
       }
     }
 
     const peers = Array.from(peerMap.values()).map((p) => {
-      const waitingMyConfirmCount = p.pendingItems.filter(
-        (item) => item.waitingMyConfirm
+      const waitingMyConfirmCount = p.groupItems.filter(
+        (item) => item.direction === "owes_me" && item.pendingItem
       ).length;
-      const reportedByMeCount = p.pendingItems.filter(
-        (item) => item.reportedByMe
+      const reportedByMeCount = p.groupItems.filter(
+        (item) => item.direction === "i_owe" && item.pendingItem
       ).length;
 
       return {
         ...p,
+        net: fromCents(p.netCents),
         groupCount: p.groupNames.size,
         groupListText: Array.from(p.groupNames).join("、"),
-        hasPending: p.pendingItems.length > 0,
+        hasPending: waitingMyConfirmCount > 0 || reportedByMeCount > 0,
         waitingMyConfirmCount,
         reportedByMeCount,
       };
@@ -985,41 +1102,43 @@ export default function App() {
       .filter((p) => p.net > 0.01)
       .sort((a, b) => b.net - a.net);
 
-    const totalOweOthers = Number(
-      oweOthers.reduce((s, p) => s + Math.max(0, -p.net), 0).toFixed(2)
+    const totalOweOthersCents = oweOthers.reduce(
+      (s, p) => s + Math.max(0, -p.netCents),
+      0
     );
-    const totalOthersOweMe = Number(
-      othersOweMe.reduce((s, p) => s + Math.max(0, p.net), 0).toFixed(2)
+    const totalOthersOweMeCents = othersOweMe.reduce(
+      (s, p) => s + Math.max(0, p.netCents),
+      0
     );
 
     return {
       peers,
       oweOthers,
       othersOweMe,
-      totalOweOthers,
-      totalOthersOweMe,
+      totalOweOthers: fromCents(totalOweOthersCents),
+      totalOthersOweMe: fromCents(totalOthersOweMeCents),
     };
   }, [groups, groupSnapshots, user]);
 
   const overallStats = useMemo(() => {
-    let toReceive = 0;
-    let toPay = 0;
+    let toReceiveCents = 0;
+    let toPayCents = 0;
     let monthlyCount = 0;
     let unsettledGroups = 0;
 
     for (const g of groups) {
       const s = groupSnapshots[g.id];
       if (!s) continue;
-      const net = toSafeNumber(s.myNet);
-      if (net > 0) toReceive += net;
-      if (net < 0) toPay += Math.abs(net);
-      if (Math.abs(net) > 0.01) unsettledGroups += 1;
+      const netCents = toCents(s.myNet);
+      if (netCents > 0) toReceiveCents += netCents;
+      if (netCents < 0) toPayCents += Math.abs(netCents);
+      if (Math.abs(netCents) > 1) unsettledGroups += 1;
       monthlyCount += toSafeNumber(s.monthlyCount);
     }
 
     return {
-      toReceive: Number(toReceive.toFixed(2)),
-      toPay: Number(toPay.toFixed(2)),
+      toReceive: fromCents(toReceiveCents),
+      toPay: fromCents(toPayCents),
       monthlyCount,
       unsettledGroups,
     };
@@ -1061,11 +1180,7 @@ export default function App() {
 
   const totalUnsettledAmount = useMemo(
     () =>
-      Number(
-        transfers
-          .reduce((sum, t) => sum + toSafeNumber(t.amount), 0)
-          .toFixed(2)
-      ),
+      fromCents(transfers.reduce((sum, t) => sum + toCents(t.amount), 0)),
     [transfers]
   );
 
@@ -1217,6 +1332,7 @@ export default function App() {
               onClick={() => {
                 setPaymentLinkInput(user.paymentLink || "");
                 setPaymentQrInput(user.paymentQrImage || "");
+                setModalError("");
                 setModalMode("payment");
               }}
             >
@@ -1347,7 +1463,8 @@ export default function App() {
                 </div>
               </div>
 
-              {crossGroupSummary.peers.length === 0 ? (
+              {crossGroupSummary.oweOthers.length === 0 &&
+              crossGroupSummary.othersOweMe.length === 0 ? (
                 <p style={{ color: "#9ca3af", margin: 0, fontSize: "0.9rem" }}>
                   目前所有群組帳目皆已打平，沒有跨群組未結清往來。
                 </p>
@@ -1411,16 +1528,10 @@ export default function App() {
                                     flexWrap: "wrap",
                                   }}
                                 >
-                                  <strong>
-                                    {p.net < -0.01
-                                      ? `欠 ${p.peerName}`
-                                      : `與 ${p.peerName}`}
+                                  <strong>欠 {p.peerName}</strong>
+                                  <strong style={{ color: "#f0542c" }}>
+                                    {formatNTD(Math.abs(p.net))}
                                   </strong>
-                                  {p.net < -0.01 && (
-                                    <strong style={{ color: "#f0542c" }}>
-                                      {formatNTD(Math.abs(p.net))}
-                                    </strong>
-                                  )}
                                   {p.reportedByMeCount > 0 && (
                                     <span
                                       style={{
@@ -1433,6 +1544,7 @@ export default function App() {
                                         color: "#93c5fd",
                                         border:
                                           "1px solid rgba(59, 130, 246, 0.45)",
+                                        whiteSpace: "nowrap",
                                       }}
                                     >
                                       待 {p.peerName} 確認（{p.reportedByMeCount}
@@ -1464,6 +1576,7 @@ export default function App() {
                                       fontSize: "0.78rem",
                                       color: "#93c5fd",
                                       padding: "0.25rem 0.4rem",
+                                      whiteSpace: "nowrap",
                                     }}
                                   >
                                     已回報轉帳，等待確認
@@ -1477,6 +1590,8 @@ export default function App() {
                                       fontSize: "0.78rem",
                                       borderColor: "rgba(59, 130, 246, 0.5)",
                                       color: "#93c5fd",
+                                      whiteSpace: "nowrap",
+                                      flexShrink: 0,
                                     }}
                                     disabled={settlingPeerKey === p.peerKey}
                                     onClick={() =>
@@ -1553,14 +1668,10 @@ export default function App() {
                                 }}
                               >
                                 <strong>{p.peerName}</strong>
-                                {p.net > 0.01 && (
-                                  <>
-                                    <span>欠我</span>
-                                    <strong style={{ color: "#22c58b" }}>
-                                      {formatNTD(p.net)}
-                                    </strong>
-                                  </>
-                                )}
+                                <span>欠我</span>
+                                <strong style={{ color: "#22c58b" }}>
+                                  {formatNTD(p.net)}
+                                </strong>
                                 {p.waitingMyConfirmCount > 0 && (
                                   <span
                                     style={{
@@ -1573,6 +1684,7 @@ export default function App() {
                                       color: "#93c5fd",
                                       border:
                                         "1px solid rgba(59, 130, 246, 0.45)",
+                                      whiteSpace: "nowrap",
                                     }}
                                   >
                                     對方已回報轉帳（{p.waitingMyConfirmCount}）
@@ -1595,6 +1707,8 @@ export default function App() {
                               style={{
                                 padding: "0.3rem 0.65rem",
                                 fontSize: "0.8rem",
+                                whiteSpace: "nowrap",
+                                flexShrink: 0,
                               }}
                               disabled={
                                 settlingPeerKey === p.peerKey ||
@@ -1604,7 +1718,7 @@ export default function App() {
                             >
                               {settlingPeerKey === p.peerKey
                                 ? "結清中..."
-                                : p.groupItems.some((item) => item.pendingItem)
+                                : p.waitingMyConfirmCount > 0
                                 ? `確認收到款項（${p.groupItems.length}筆）`
                                 : `一鍵結清（${p.groupItems.length}筆）`}
                             </button>
@@ -1718,14 +1832,20 @@ export default function App() {
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => setModalMode("create")}
+                onClick={() => {
+                  setModalError("");
+                  setModalMode("create");
+                }}
               >
                 ＋ 建立新群組
               </button>
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => setModalMode("join")}
+                onClick={() => {
+                  setModalError("");
+                  setModalMode("join");
+                }}
               >
                 輸入邀請碼加入
               </button>
@@ -1925,6 +2045,7 @@ export default function App() {
                       className="btn-hero-light"
                       onClick={() => {
                         setGroupSubTab("expenses");
+                        resetExpenseForm();
                         setShowAddExpense(true);
                       }}
                     >
@@ -2118,7 +2239,15 @@ export default function App() {
                   <button
                     type="button"
                     className="btn btn-primary"
-                    onClick={() => setShowAddExpense((p) => !p)}
+                    onClick={() => {
+                      if (showAddExpense) {
+                        setShowAddExpense(false);
+                        resetExpenseForm();
+                      } else {
+                        resetExpenseForm();
+                        setShowAddExpense(true);
+                      }
+                    }}
                   >
                     {showAddExpense ? "收起表單" : "＋ 新增帳目"}
                   </button>
@@ -2128,9 +2257,14 @@ export default function App() {
                   <form
                     onSubmit={async (e) => {
                       e.preventDefault();
-                      if (!expenseTitle.trim()) return;
+                      setExpenseFormError("");
+
+                      if (!expenseTitle.trim()) {
+                        setExpenseFormError("請輸入項目名稱");
+                        return;
+                      }
                       if (expenseCurrency !== "TWD" && effectiveRate <= 0) {
-                        setActionMsg("請輸入有效的匯率");
+                        setExpenseFormError("匯率必須大於 0");
                         return;
                       }
 
@@ -2142,17 +2276,32 @@ export default function App() {
 
                       try {
                         if (splitMode === "equal") {
-                          if (!expenseAmount) return;
-                          if (selectedParticipantIds.length === 0) {
-                            setActionMsg("請至少勾選一位參與分攤的成員");
+                          const rawForeignTotal = Number(expenseAmount);
+                          if (
+                            !Number.isFinite(rawForeignTotal) ||
+                            rawForeignTotal <= 0
+                          ) {
+                            setExpenseFormError("消費金額必須大於 0");
                             return;
                           }
-                          const rawForeignTotal = toSafeNumber(expenseAmount);
-                          const convertedTwdTotal = Number(
-                            (rawForeignTotal * effectiveRate).toFixed(2)
+                          if (selectedParticipantIds.length === 0) {
+                            setExpenseFormError("請至少勾選一位參與分攤的成員");
+                            return;
+                          }
+
+                          const convertedTwdTotal = fromCents(
+                            Math.round(rawForeignTotal * effectiveRate * 100)
                           );
                           if (convertedTwdTotal <= 0) {
-                            setActionMsg("換算後台幣金額必須大於 0");
+                            setExpenseFormError("換算後台幣金額必須大於 0");
+                            return;
+                          }
+                          if (convertedTwdTotal > MAX_EXPENSE_AMOUNT_TWD) {
+                            setExpenseFormError(
+                              `單筆金額不可超過 ${formatNTD(
+                                MAX_EXPENSE_AMOUNT_TWD
+                              )}`
+                            );
                             return;
                           }
 
@@ -2163,48 +2312,62 @@ export default function App() {
                                   rawForeignTotal
                                 )})`
                               : "";
-
+                          const formattedTitle = `[${expenseCategory}] ${expenseTitle.trim()}${foreignSuffix}`;
                           const parts = members.filter((m) =>
                             selectedParticipantIds.includes(m.userId)
                           );
-                          await addExpenseWithEqualSplit({
-                            groupId: activeGroup.id,
-                            title: `[${expenseCategory}] ${expenseTitle.trim()}${foreignSuffix}`,
-                            amount: convertedTwdTotal,
-                            payer,
-                            participants: parts,
-                          });
+
+                          if (editingExpenseId) {
+                            await updateExpense({
+                              expenseId: editingExpenseId,
+                              groupId: activeGroup.id,
+                              title: formattedTitle,
+                              amount: convertedTwdTotal,
+                              payer,
+                              splitType: "equal",
+                              participants: parts,
+                            });
+                          } else {
+                            await addExpenseWithEqualSplit({
+                              groupId: activeGroup.id,
+                              title: formattedTitle,
+                              amount: convertedTwdTotal,
+                              payer,
+                              participants: parts,
+                            });
+                          }
                         } else {
                           const rawCustomList = members.map((m) => ({
                             userId: m.userId,
                             displayName: m.displayName,
                             rawAmount: toSafeNumber(customAmounts[m.userId]),
                           }));
-                          const rawSum = Number(
-                            rawCustomList
-                              .reduce((acc, item) => acc + item.rawAmount, 0)
-                              .toFixed(2)
+                          const rawSum = fromCents(
+                            rawCustomList.reduce(
+                              (acc, item) => acc + toCents(item.rawAmount),
+                              0
+                            )
                           );
                           const rawFinalTotal = expenseAmount
-                            ? toSafeNumber(expenseAmount)
+                            ? Number(expenseAmount)
                             : rawSum;
 
-                          if (rawFinalTotal <= 0) {
-                            setActionMsg("請輸入各成員的消費金額");
+                          if (
+                            !Number.isFinite(rawFinalTotal) ||
+                            rawFinalTotal <= 0
+                          ) {
+                            setExpenseFormError("請輸入有效的總金額或各成員金額");
                             return;
                           }
                           if (Math.abs(rawSum - rawFinalTotal) > 0.01) {
-                            setActionMsg(
+                            setExpenseFormError(
                               `各別金額加總（${formatForeignAmount(
                                 expenseCurrency,
                                 rawSum
                               )}）與總金額（${formatForeignAmount(
                                 expenseCurrency,
                                 rawFinalTotal
-                              )}）差了 ${formatForeignAmount(
-                                expenseCurrency,
-                                Math.abs(rawFinalTotal - rawSum)
-                              )}`
+                              )}）不一致`
                             );
                             return;
                           }
@@ -2212,15 +2375,24 @@ export default function App() {
                           const customListTwd = rawCustomList.map((item) => ({
                             userId: item.userId,
                             displayName: item.displayName,
-                            amount: Number(
-                              (item.rawAmount * effectiveRate).toFixed(2)
+                            amount: fromCents(
+                              Math.round(item.rawAmount * effectiveRate * 100)
                             ),
                           }));
-                          const finalTotalTwd = Number(
-                            customListTwd
-                              .reduce((acc, item) => acc + item.amount, 0)
-                              .toFixed(2)
+                          const finalTotalTwd = fromCents(
+                            customListTwd.reduce(
+                              (acc, item) => acc + toCents(item.amount),
+                              0
+                            )
                           );
+                          if (finalTotalTwd > MAX_EXPENSE_AMOUNT_TWD) {
+                            setExpenseFormError(
+                              `單筆金額不可超過 ${formatNTD(
+                                MAX_EXPENSE_AMOUNT_TWD
+                              )}`
+                            );
+                            return;
+                          }
 
                           const foreignSuffix =
                             expenseCurrency !== "TWD"
@@ -2229,30 +2401,63 @@ export default function App() {
                                   rawFinalTotal
                                 )})`
                               : "";
+                          const formattedTitle = `[${expenseCategory}] ${expenseTitle.trim()}${foreignSuffix}`;
 
-                          await addExpenseWithCustomSplit({
-                            groupId: activeGroup.id,
-                            title: `[${expenseCategory}] ${expenseTitle.trim()}${foreignSuffix}`,
-                            amount: finalTotalTwd,
-                            payer,
-                            customSplits: customListTwd,
-                          });
+                          if (editingExpenseId) {
+                            await updateExpense({
+                              expenseId: editingExpenseId,
+                              groupId: activeGroup.id,
+                              title: formattedTitle,
+                              amount: finalTotalTwd,
+                              payer,
+                              splitType: "exact",
+                              customSplits: customListTwd,
+                            });
+                          } else {
+                            await addExpenseWithCustomSplit({
+                              groupId: activeGroup.id,
+                              title: formattedTitle,
+                              amount: finalTotalTwd,
+                              payer,
+                              customSplits: customListTwd,
+                            });
+                          }
                         }
 
-                        setExpenseTitle("");
-                        setExpenseAmount("");
-                        setCustomAmounts({});
+                        const isEdit = Boolean(editingExpenseId);
+                        resetExpenseForm();
                         setShowAddExpense(false);
-                        setActionMsg("已新增帳目");
+                        setActionMsg(isEdit ? "已更新帳目" : "已新增帳目");
                         await openGroup(activeGroup, user, "expenses");
                         await loadGroupsAndStats(user.userId);
                       } catch (err) {
-                        setActionMsg(err.message || "新增帳目失敗");
+                        setExpenseFormError(
+                          err.message || "儲存帳目失敗，請稍後再試"
+                        );
                       }
                     }}
                     className="card-surface"
                   >
-                    <h3 style={{ marginTop: 0 }}>新增一筆帳目</h3>
+                    <h3 style={{ marginTop: 0 }}>
+                      {editingExpenseId ? "編輯帳目" : "新增一筆帳目"}
+                    </h3>
+
+                    {expenseFormError && (
+                      <div
+                        style={{
+                          marginBottom: "0.75rem",
+                          padding: "0.55rem 0.75rem",
+                          borderRadius: "8px",
+                          backgroundColor: "rgba(239, 68, 68, 0.14)",
+                          border: "1px solid rgba(239, 68, 68, 0.45)",
+                          color: "#fca5a5",
+                          fontSize: "0.86rem",
+                        }}
+                      >
+                        {expenseFormError}
+                      </div>
+                    )}
+
                     <div
                       style={{
                         display: "grid",
@@ -2266,12 +2471,16 @@ export default function App() {
                         className="input-dark"
                         placeholder="項目名稱（例如：晚餐、車資）"
                         value={expenseTitle}
-                        onChange={(e) => setExpenseTitle(e.target.value)}
+                        onChange={(e) => {
+                          setExpenseTitle(e.target.value);
+                          setExpenseFormError("");
+                        }}
                         required
                       />
                       <input
                         type="number"
                         min="0.01"
+                        max={MAX_EXPENSE_AMOUNT_TWD}
                         step="any"
                         className="input-dark"
                         placeholder={
@@ -2280,7 +2489,10 @@ export default function App() {
                             : `總金額 (${expenseCurrency})`
                         }
                         value={expenseAmount}
-                        onChange={(e) => setExpenseAmount(e.target.value)}
+                        onChange={(e) => {
+                          setExpenseAmount(e.target.value);
+                          setExpenseFormError("");
+                        }}
                         required={splitMode === "equal"}
                       />
                     </div>
@@ -2343,6 +2555,7 @@ export default function App() {
                             style={{
                               padding: "0.28rem 0.6rem",
                               fontSize: "0.78rem",
+                              whiteSpace: "nowrap",
                             }}
                             onClick={() =>
                               refreshExchangeRates(expenseCurrency)
@@ -2364,13 +2577,15 @@ export default function App() {
                         >
                           {toSafeNumber(expenseAmount) > 0
                             ? `折合台幣：${formatNTD(
-                                Number(
-                                  (
-                                    toSafeNumber(expenseAmount) * effectiveRate
-                                  ).toFixed(2)
+                                fromCents(
+                                  Math.round(
+                                    toSafeNumber(expenseAmount) *
+                                      effectiveRate *
+                                      100
+                                  )
                                 )
-                              )}（結算將自動以台幣計算）`
-                            : `請輸入 ${expenseCurrency} 金額，系統將自動換算成台幣記帳`}
+                              )}（四捨五入至小數點後兩位結算）`
+                            : `請輸入 ${expenseCurrency} 金額，系統將自動換算成台幣並四捨五入至小數兩位記帳`}
                           {rateMeta.isLive && rateMeta.updatedAt
                             ? ` ・ 即時匯率更新於 ${rateMeta.updatedAt}`
                             : ""}
@@ -2526,10 +2741,10 @@ export default function App() {
                                     >
                                       (≈{" "}
                                       {formatNTD(
-                                        Number(
-                                          (
-                                            rawMemberVal * effectiveRate
-                                          ).toFixed(2)
+                                        fromCents(
+                                          Math.round(
+                                            rawMemberVal * effectiveRate * 100
+                                          )
                                         )
                                       )}
                                       )
@@ -2556,21 +2771,18 @@ export default function App() {
                         })}
 
                         {(() => {
-                          const enteredSum = Number(
-                            members
-                              .reduce(
-                                (acc, m) =>
-                                  acc + toSafeNumber(customAmounts[m.userId]),
-                                0
-                              )
-                              .toFixed(2)
+                          const enteredSumCents = members.reduce(
+                            (acc, m) =>
+                              acc + toCents(customAmounts[m.userId]),
+                            0
                           );
+                          const enteredSum = fromCents(enteredSumCents);
                           const targetTotal = toSafeNumber(expenseAmount);
-                          const diff = Number(
-                            (targetTotal - enteredSum).toFixed(2)
+                          const diff = fromCents(
+                            toCents(targetTotal) - enteredSumCents
                           );
-                          const enteredTwdSum = Number(
-                            (enteredSum * effectiveRate).toFixed(2)
+                          const enteredTwdSum = fromCents(
+                            Math.round(enteredSum * effectiveRate * 100)
                           );
 
                           return (
@@ -2630,9 +2842,23 @@ export default function App() {
                       </div>
                     )}
 
-                    <button type="submit" className="btn btn-primary">
-                      確認新增
-                    </button>
+                    <div style={{ display: "flex", gap: "0.5rem" }}>
+                      <button type="submit" className="btn btn-primary">
+                        {editingExpenseId ? "儲存變更" : "確認新增"}
+                      </button>
+                      {editingExpenseId && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => {
+                            resetExpenseForm();
+                            setShowAddExpense(false);
+                          }}
+                        >
+                          取消編輯
+                        </button>
+                      )}
+                    </div>
                   </form>
                 )}
 
@@ -2670,7 +2896,7 @@ export default function App() {
                           style={{
                             display: "flex",
                             alignItems: "center",
-                            gap: "0.55rem",
+                            gap: "0.45rem",
                             flexWrap: "wrap",
                           }}
                         >
@@ -2681,6 +2907,7 @@ export default function App() {
                             style={{
                               padding: "0.3rem 0.65rem",
                               fontSize: "0.82rem",
+                              whiteSpace: "nowrap",
                             }}
                             onClick={() => toggleExpenseExpand(exp.id)}
                           >
@@ -2692,8 +2919,23 @@ export default function App() {
                             style={{
                               padding: "0.3rem 0.65rem",
                               fontSize: "0.82rem",
+                              color: "#93c5fd",
+                              borderColor: "rgba(59,130,246,0.4)",
+                              whiteSpace: "nowrap",
+                            }}
+                            onClick={() => startEditExpense(exp)}
+                          >
+                            編輯
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            style={{
+                              padding: "0.3rem 0.65rem",
+                              fontSize: "0.82rem",
                               color: "#f87171",
                               borderColor: "rgba(248,113,113,0.35)",
+                              whiteSpace: "nowrap",
                             }}
                             onClick={() => handleDeleteExpense(exp)}
                           >
@@ -2839,6 +3081,7 @@ export default function App() {
                             fontSize: "0.76rem",
                             color: "#fbbf24",
                             borderColor: "rgba(251, 191, 36, 0.45)",
+                            whiteSpace: "nowrap",
                           }}
                           onClick={() =>
                             handleCopyText(
@@ -2925,6 +3168,8 @@ export default function App() {
                                       color: "#93c5fd",
                                       border:
                                         "1px solid rgba(59, 130, 246, 0.45)",
+                                      whiteSpace: "nowrap",
+                                      display: "inline-block",
                                     }}
                                   >
                                     待 {t.toUserName} 確認收款
@@ -2945,6 +3190,8 @@ export default function App() {
                                       color: "#fca5a5",
                                       border:
                                         "1px solid rgba(248, 113, 113, 0.45)",
+                                      whiteSpace: "nowrap",
+                                      display: "inline-block",
                                     }}
                                   >
                                     {deadlineStatus.shortBadge}・
@@ -2964,6 +3211,8 @@ export default function App() {
                                       color: "#fbbf24",
                                       border:
                                         "1px solid rgba(251, 191, 36, 0.45)",
+                                      whiteSpace: "nowrap",
+                                      display: "inline-block",
                                     }}
                                   >
                                     明日到期
@@ -2975,6 +3224,10 @@ export default function App() {
                                 <button
                                   type="button"
                                   className="btn btn-success"
+                                  style={{
+                                    whiteSpace: "nowrap",
+                                    flexShrink: 0,
+                                  }}
                                   onClick={async () => {
                                     const confirmed = window.confirm(
                                       `確定已收到「${t.fromUserName}」的 ${formatNTD(
@@ -3031,18 +3284,20 @@ export default function App() {
                                       style={{
                                         fontSize: "0.82rem",
                                         color: "#93c5fd",
+                                        whiteSpace: "nowrap",
                                       }}
                                     >
-                                      已回報轉帳，等待 {t.toUserName} 確認
+                                      等待 {t.toUserName} 確認
                                     </span>
                                     <button
                                       type="button"
                                       className="btn btn-secondary"
                                       style={{
-                                        fontSize: "0.78rem",
-                                        padding: "0.25rem 0.6rem",
-                                        borderColor: "rgba(248, 113, 113, 0.5)",
-                                        color: "#fca5a5",
+                                        padding: "0.2rem 0.55rem",
+                                        fontSize: "0.76rem",
+                                        color: "#f87171",
+                                        borderColor: "rgba(248,113,113,0.4)",
+                                        whiteSpace: "nowrap",
                                       }}
                                       onClick={async () => {
                                         try {
@@ -3075,6 +3330,8 @@ export default function App() {
                                     style={{
                                       borderColor: "rgba(59, 130, 246, 0.5)",
                                       color: "#93c5fd",
+                                      whiteSpace: "nowrap",
+                                      flexShrink: 0,
                                     }}
                                     onClick={async () => {
                                       try {
@@ -3106,6 +3363,7 @@ export default function App() {
                                   style={{
                                     fontSize: "0.82rem",
                                     color: "#9ca3af",
+                                    whiteSpace: "nowrap",
                                   }}
                                 >
                                   僅收款人可確認結清
@@ -3190,6 +3448,7 @@ export default function App() {
                                       fontSize: "0.78rem",
                                       borderColor: "rgba(34, 197, 139, 0.5)",
                                       color: "#6ee7b7",
+                                      whiteSpace: "nowrap",
                                     }}
                                     onClick={() =>
                                       setPreviewQrData({
@@ -3208,6 +3467,7 @@ export default function App() {
                                   style={{
                                     padding: "0.25rem 0.6rem",
                                     fontSize: "0.78rem",
+                                    whiteSpace: "nowrap",
                                   }}
                                   onClick={async () => {
                                     try {
@@ -3256,6 +3516,7 @@ export default function App() {
                                     fontSize: "0.78rem",
                                     borderColor: "rgba(251, 191, 36, 0.45)",
                                     color: "#fbbf24",
+                                    whiteSpace: "nowrap",
                                   }}
                                   onClick={() => {
                                     const dueNote =
@@ -3288,6 +3549,7 @@ export default function App() {
                                       style={{
                                         padding: "0.25rem 0.55rem",
                                         fontSize: "0.78rem",
+                                        whiteSpace: "nowrap",
                                       }}
                                       onClick={() =>
                                         handleCopyText(
@@ -3308,6 +3570,7 @@ export default function App() {
                                           padding: "0.25rem 0.55rem",
                                           fontSize: "0.78rem",
                                           textDecoration: "none",
+                                          whiteSpace: "nowrap",
                                         }}
                                       >
                                         開啟連結
@@ -3421,6 +3684,7 @@ export default function App() {
                                       fontSize: "0.76rem",
                                       color: "#f87171",
                                       borderColor: "rgba(248,113,113,0.4)",
+                                      whiteSpace: "nowrap",
                                     }}
                                     onClick={async () => {
                                       const ok = window.confirm(
@@ -3507,24 +3771,40 @@ export default function App() {
                   <form
                     onSubmit={async (e) => {
                       e.preventDefault();
-                      if (!guestNameInput.trim()) return;
+                      setGuestError("");
+                      const trimmed = guestNameInput.trim();
+                      if (!trimmed) {
+                        setGuestError("請輸入同行友人姓名");
+                        return;
+                      }
+                      const dup = members.some(
+                        (m) =>
+                          (m.displayName || "").trim().toLowerCase() ===
+                          trimmed.toLowerCase()
+                      );
+                      if (dup) {
+                        setGuestError(
+                          `群組中已有名為「${trimmed}」的成員，請加註區別`
+                        );
+                        return;
+                      }
                       try {
                         await addGuestMemberToGroup({
                           groupId: activeGroup.id,
-                          guestName: guestNameInput.trim(),
+                          guestName: trimmed,
                         });
                         setGuestNameInput("");
-                        setActionMsg("已新增同行友人");
+                        setActionMsg(`已新增手動成員「${trimmed}」`);
                         await openGroup(activeGroup, user, "invite");
                         await loadGroupsAndStats(user.userId);
                       } catch (err) {
-                        setActionMsg(err.message || "新增友人失敗");
+                        setGuestError(err.message || "新增友人失敗");
                       }
                     }}
                     style={{
                       display: "flex",
                       gap: "0.5rem",
-                      marginBottom: "0.85rem",
+                      marginBottom: guestError ? "0.35rem" : "0.85rem",
                     }}
                   >
                     <input
@@ -3532,12 +3812,30 @@ export default function App() {
                       className="input-dark"
                       placeholder="新增同行友人姓名"
                       value={guestNameInput}
-                      onChange={(e) => setGuestNameInput(e.target.value)}
+                      onChange={(e) => {
+                        setGuestNameInput(e.target.value);
+                        setGuestError("");
+                      }}
                     />
-                    <button type="submit" className="btn btn-secondary">
+                    <button
+                      type="submit"
+                      className="btn btn-secondary"
+                      style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+                    >
                       ＋ 加入
                     </button>
                   </form>
+                  {guestError && (
+                    <div
+                      style={{
+                        color: "#fca5a5",
+                        fontSize: "0.82rem",
+                        marginBottom: "0.75rem",
+                      }}
+                    >
+                      {guestError}
+                    </div>
+                  )}
                   <div
                     style={{
                       display: "flex",
@@ -3545,22 +3843,33 @@ export default function App() {
                       gap: "0.5rem",
                     }}
                   >
-                    {members.map((m) => (
-                      <div
-                        key={m.id || m.userId}
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          padding: "0.45rem 0",
-                          borderBottom: "1px solid #232730",
-                        }}
-                      >
-                        <span>{m.displayName}</span>
-                        <span style={{ color: "#22c58b", fontSize: "0.85rem" }}>
-                          已加入
-                        </span>
-                      </div>
-                    ))}
+                    {members.map((m) => {
+                      const isGuestMember =
+                        m.isGuest || String(m.userId || "").startsWith("guest_");
+                      return (
+                        <div
+                          key={m.id || m.userId}
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            padding: "0.45rem 0",
+                            borderBottom: "1px solid #232730",
+                          }}
+                        >
+                          <span>{m.displayName}</span>
+                          <span
+                            style={{
+                              color: isGuestMember ? "#fbbf24" : "#22c58b",
+                              fontSize: "0.82rem",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {isGuestMember ? "手動成員" : "已加入"}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               </div>
@@ -3714,6 +4023,7 @@ export default function App() {
                       color: "#f87171",
                       opacity: hasUnsettledBalance ? 0.5 : 1,
                       cursor: hasUnsettledBalance ? "not-allowed" : "pointer",
+                      whiteSpace: "nowrap",
                     }}
                     onClick={handleLeaveGroup}
                   >
@@ -3724,6 +4034,42 @@ export default function App() {
                       : "退出群組"}
                   </button>
                 </div>
+
+                <div
+                  style={{
+                    marginTop: "1rem",
+                    paddingTop: "1rem",
+                    borderTop: "1px solid #232730",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: "0.75rem",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 700, color: "#ef4444" }}>
+                      刪除整個群組
+                    </div>
+                    <div style={{ fontSize: "0.84rem", color: "#9ca3af" }}>
+                      永久刪除群組及其所有成員、帳目、分攤明細與結算紀錄（無法復原）
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={deletingGroup}
+                    style={{
+                      borderColor: "rgba(239,68,68,0.65)",
+                      backgroundColor: "rgba(239,68,68,0.12)",
+                      color: "#fca5a5",
+                      whiteSpace: "nowrap",
+                    }}
+                    onClick={handleDeleteGroup}
+                  >
+                    {deletingGroup ? "刪除中..." : "刪除群組"}
+                  </button>
+                </div>
               </div>
             )}
           </>
@@ -3731,13 +4077,23 @@ export default function App() {
       </main>
 
       {modalMode && (
-        <div className="modal-backdrop" onClick={() => setModalMode(null)}>
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            setModalMode(null);
+            setModalError("");
+          }}
+        >
           <div className="modal-box" onClick={(e) => e.stopPropagation()}>
             {modalMode === "create" && (
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  if (!groupName.trim()) return;
+                  setModalError("");
+                  if (!groupName.trim()) {
+                    setModalError("請輸入群組名稱");
+                    return;
+                  }
                   try {
                     const created = await createGroup({
                       name: groupName.trim(),
@@ -3751,18 +4107,32 @@ export default function App() {
                     await loadGroupsAndStats(user.userId);
                     await openGroup(created, user, "overview");
                   } catch (err) {
-                    setActionMsg(err.message || "建立群組失敗");
+                    setModalError(err.message || "建立群組失敗");
                   }
                 }}
               >
                 <h3 style={{ marginTop: 0 }}>建立新群組</h3>
+                {modalError && (
+                  <div
+                    style={{
+                      marginBottom: "0.65rem",
+                      color: "#fca5a5",
+                      fontSize: "0.84rem",
+                    }}
+                  >
+                    {modalError}
+                  </div>
+                )}
                 <input
                   type="text"
                   className="input-dark"
                   style={{ marginBottom: "0.65rem" }}
                   placeholder="群組名稱（例如：沖繩四天三夜）"
                   value={groupName}
-                  onChange={(e) => setGroupName(e.target.value)}
+                  onChange={(e) => {
+                    setGroupName(e.target.value);
+                    setModalError("");
+                  }}
                   required
                   autoFocus
                 />
@@ -3784,7 +4154,10 @@ export default function App() {
                   <button
                     type="button"
                     className="btn btn-secondary"
-                    onClick={() => setModalMode(null)}
+                    onClick={() => {
+                      setModalMode(null);
+                      setModalError("");
+                    }}
                   >
                     取消
                   </button>
@@ -3799,7 +4172,11 @@ export default function App() {
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  if (!inviteCodeInput.trim()) return;
+                  setModalError("");
+                  if (!inviteCodeInput.trim()) {
+                    setModalError("請輸入 6 碼邀請碼");
+                    return;
+                  }
                   try {
                     const joined = await joinGroupByInviteCode({
                       inviteCode: inviteCodeInput.trim(),
@@ -3811,18 +4188,32 @@ export default function App() {
                     await loadGroupsAndStats(user.userId);
                     await openGroup(joined, user, "overview");
                   } catch (err) {
-                    setActionMsg(err.message || "加入群組失敗");
+                    setModalError(err.message || "加入群組失敗");
                   }
                 }}
               >
                 <h3 style={{ marginTop: 0 }}>加入現有群組</h3>
+                {modalError && (
+                  <div
+                    style={{
+                      marginBottom: "0.65rem",
+                      color: "#fca5a5",
+                      fontSize: "0.84rem",
+                    }}
+                  >
+                    {modalError}
+                  </div>
+                )}
                 <input
                   type="text"
                   className="input-dark"
                   style={{ marginBottom: "1rem", textTransform: "uppercase" }}
                   placeholder="輸入 6 碼邀請碼"
                   value={inviteCodeInput}
-                  onChange={(e) => setInviteCodeInput(e.target.value)}
+                  onChange={(e) => {
+                    setInviteCodeInput(e.target.value);
+                    setModalError("");
+                  }}
                   required
                   autoFocus
                 />
@@ -3836,7 +4227,10 @@ export default function App() {
                   <button
                     type="button"
                     className="btn btn-secondary"
-                    onClick={() => setModalMode(null)}
+                    onClick={() => {
+                      setModalMode(null);
+                      setModalError("");
+                    }}
                   >
                     取消
                   </button>

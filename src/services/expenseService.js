@@ -29,7 +29,7 @@ export async function addExpenseWithEqualSplit({
     throw new Error("消費金額必須大於 0。");
   }
   if (!participants || participants.length === 0) {
-    throw new Error("請至少勾選一位參與分帳的成員。");
+    throw new Error("請至少勾選一位參與分攤的成員。");
   }
 
   const batch = writeBatch(db);
@@ -110,7 +110,7 @@ export async function addExpenseWithCustomSplit({
   );
   if (Math.abs(sumSplits - numericAmount) > 0.01) {
     throw new Error(
-      `各別金額加總（NT$ ${sumSplits}）與總金額（NT$ ${numericAmount}）不一致。`
+      `各別金額加總（NT$ ${sumSplits}）與總金額（NT$ ${numericAmount}）不一致`
     );
   }
 
@@ -149,6 +149,131 @@ export async function addExpenseWithCustomSplit({
 }
 
 /**
+ * 編輯既有消費紀錄並重新計算分攤明細 (BUG-04)
+ */
+export async function updateExpense({
+  expenseId,
+  groupId,
+  title,
+  amount,
+  payer,
+  splitType = "equal",
+  participants = [],
+  customSplits = [],
+  expenseDate,
+}) {
+  if (!expenseId) {
+    throw new Error("缺少帳目 ID。");
+  }
+  const numericAmount = Number(amount);
+  if (!title || !title.trim()) {
+    throw new Error("請輸入消費項目名稱。");
+  }
+  if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+    throw new Error("消費金額必須大於 0。");
+  }
+
+  const expenseRef = doc(db, "expenses", expenseId);
+  const batch = writeBatch(db);
+
+  // 先刪除該筆帳目原有的 splitDetails
+  const oldSplitsSnap = await getDocs(
+    query(collection(db, "splitDetails"), where("expenseId", "==", expenseId))
+  );
+  oldSplitsSnap.docs.forEach((d) => {
+    batch.delete(d.ref);
+  });
+
+  if (splitType === "equal") {
+    if (!participants || participants.length === 0) {
+      throw new Error("請至少勾選一位參與分攤的成員。");
+    }
+
+    batch.update(expenseRef, {
+      title: title.trim(),
+      amount: numericAmount,
+      paidBy: payer.userId,
+      paidByName: payer.displayName,
+      splitType: "equal",
+      participantIds: participants.map((p) => p.userId),
+      ...(expenseDate ? { expenseDate } : {}),
+      updatedAt: serverTimestamp(),
+    });
+
+    const totalCents = Math.round(numericAmount * 100);
+    const count = participants.length;
+    const baseShareCents = Math.floor(totalCents / count);
+    const remainderCents = totalCents - baseShareCents * count;
+
+    participants.forEach((member, idx) => {
+      const shareCents = baseShareCents + (idx === 0 ? remainderCents : 0);
+      const owedAmount = Number((shareCents / 100).toFixed(2));
+      const splitId = `${expenseId}_${member.userId}`;
+      const splitRef = doc(db, "splitDetails", splitId);
+
+      batch.set(splitRef, {
+        expenseId,
+        groupId,
+        userId: member.userId,
+        displayName: member.displayName,
+        owedAmount,
+        isSettled: member.userId === payer.userId,
+        createdAt: serverTimestamp(),
+      });
+    });
+  } else {
+    const validSplits = (customSplits || [])
+      .map((s) => ({
+        userId: s.userId,
+        displayName: s.displayName,
+        owedAmount: Number(Number(s.amount || 0).toFixed(2)),
+      }))
+      .filter((s) => s.owedAmount > 0);
+
+    if (validSplits.length === 0) {
+      throw new Error("請至少輸入一位成員的分攤金額。");
+    }
+
+    const sumSplits = Number(
+      validSplits.reduce((acc, s) => acc + s.owedAmount, 0).toFixed(2)
+    );
+    if (Math.abs(sumSplits - numericAmount) > 0.01) {
+      throw new Error(
+        `各別金額加總（NT$ ${sumSplits}）與總金額（NT$ ${numericAmount}）不一致`
+      );
+    }
+
+    batch.update(expenseRef, {
+      title: title.trim(),
+      amount: numericAmount,
+      paidBy: payer.userId,
+      paidByName: payer.displayName,
+      splitType: "exact",
+      participantIds: validSplits.map((s) => s.userId),
+      ...(expenseDate ? { expenseDate } : {}),
+      updatedAt: serverTimestamp(),
+    });
+
+    validSplits.forEach((member) => {
+      const splitId = `${expenseId}_${member.userId}`;
+      const splitRef = doc(db, "splitDetails", splitId);
+
+      batch.set(splitRef, {
+        expenseId,
+        groupId,
+        userId: member.userId,
+        displayName: member.displayName,
+        owedAmount: member.owedAmount,
+        isSettled: member.userId === payer.userId,
+        createdAt: serverTimestamp(),
+      });
+    });
+  }
+
+  await batch.commit();
+}
+
+/**
  * 取得某群組的所有消費紀錄（依建立時間由新到舊排序）
  */
 export async function getGroupExpenses(groupId) {
@@ -179,7 +304,7 @@ export async function getGroupSplitDetails(groupId) {
 }
 
 /**
- * 刪除單筆消費紀錄及其對應的所有分攤明細；
+ * 刪除單筆消費紀錄與其對應的所有分攤明細；
  * 若刪除後該群組已無任何帳目，一併清除該群組的結清紀錄避免餘額反轉鎖死 (BUG-01)
  */
 export async function deleteExpense(expenseId) {
