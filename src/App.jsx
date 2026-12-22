@@ -54,7 +54,7 @@ const AVATAR_COLORS = ["#f0542c", "#10b981", "#8b5cf6", "#f59e0b", "#3b82f6"];
 const MAX_EXPENSE_AMOUNT_TWD = 10_000_000;
 
 // BUG-09: 各幣別小數位數規則（JPY / KRW 僅整數，其餘最多 2 位）
-const ZERO_DECIMAL_CURRENCIES = new Set(["JPY", "KRW"]);
+const ZERO_DECIMAL_CURRENCIES = new Set(["TWD", "JPY", "KRW"]);
 function getCurrencyStep(code) {
   return ZERO_DECIMAL_CURRENCIES.has(code) ? "1" : "0.01";
 }
