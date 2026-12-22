@@ -53,6 +53,18 @@ const COVER_PALETTES = [
 const AVATAR_COLORS = ["#f0542c", "#10b981", "#8b5cf6", "#f59e0b", "#3b82f6"];
 const MAX_EXPENSE_AMOUNT_TWD = 10_000_000;
 
+// BUG-09: 各幣別小數位數規則（JPY / KRW 僅整數，其餘最多 2 位）
+const ZERO_DECIMAL_CURRENCIES = new Set(["JPY", "KRW"]);
+function getCurrencyStep(code) {
+  return ZERO_DECIMAL_CURRENCIES.has(code) ? "1" : "0.01";
+}
+function roundByCurrency(amount, code) {
+  const n = toSafeNumber(amount);
+  return ZERO_DECIMAL_CURRENCIES.has(code)
+    ? Math.round(n)
+    : Number(n.toFixed(2));
+}
+
 function toSafeNumber(val) {
   const num = Number(val);
   if (!Number.isFinite(num)) return 0;
@@ -306,6 +318,19 @@ export default function App() {
     } else {
       const rate = rateTable[nextCode] || 1;
       setExchangeRateInput(String(rate));
+    }
+    // BUG-09: 切換到零小數幣別時，自動四捨五入現有輸入值
+    if (ZERO_DECIMAL_CURRENCIES.has(nextCode)) {
+      if (expenseAmount) {
+        setExpenseAmount(String(Math.round(toSafeNumber(expenseAmount))));
+      }
+      setCustomAmounts((prev) => {
+        const next = {};
+        for (const [k, v] of Object.entries(prev)) {
+          next[k] = v === "" ? "" : String(Math.round(toSafeNumber(v)));
+        }
+        return next;
+      });
     }
   }
 
@@ -948,6 +973,25 @@ export default function App() {
         }
 
         const u = await initLiffAndGetUser();
+
+        // BUG-05: 清除 LIFF OAuth 回傳的敏感 query 參數
+        const cleanUrl = new URL(window.location.href);
+        [
+          "code",
+          "state",
+          "liffClientId",
+          "liffRedirectUri",
+          "error",
+          "error_description",
+        ].forEach((param) => cleanUrl.searchParams.delete(param));
+        if (cleanUrl.search !== window.location.search) {
+          window.history.replaceState(
+            {},
+            "",
+            `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`
+          );
+        }
+
         if (u) {
           let mergedUser = { ...u };
           try {
@@ -1179,8 +1223,7 @@ export default function App() {
   }, [activeGroup, balances, deadlineStatus]);
 
   const totalUnsettledAmount = useMemo(
-    () =>
-      fromCents(transfers.reduce((sum, t) => sum + toCents(t.amount), 0)),
+    () => fromCents(transfers.reduce((sum, t) => sum + toCents(t.amount), 0)),
     [transfers]
   );
 
@@ -1197,6 +1240,53 @@ export default function App() {
     const r = Number(exchangeRateInput);
     return Number.isFinite(r) && r > 0 ? r : 0;
   }, [expenseCurrency, exchangeRateInput]);
+
+  // BUG-08: 帳目表單即時驗證
+  const liveExpenseValidationError = useMemo(() => {
+    if (!showAddExpense) return "";
+    if (!expenseTitle.trim()) return "請輸入消費項目名稱";
+    if (expenseCurrency !== "TWD" && effectiveRate <= 0) return "匯率必須大於 0";
+
+    if (splitMode === "equal") {
+      const amt = Number(expenseAmount);
+      if (!Number.isFinite(amt) || amt <= 0) return "消費金額必須大於 0";
+      if (
+        ZERO_DECIMAL_CURRENCIES.has(expenseCurrency) &&
+        !Number.isInteger(amt)
+      ) {
+        return `${expenseCurrency} 僅支援整數金額`;
+      }
+      if (amt * effectiveRate > MAX_EXPENSE_AMOUNT_TWD) {
+        return `單筆金額不可超過 ${formatNTD(MAX_EXPENSE_AMOUNT_TWD)}`;
+      }
+      if (selectedParticipantIds.length === 0) {
+        return "請至少勾選一位參與分攤的成員";
+      }
+    } else {
+      const sumCents = members.reduce(
+        (acc, m) => acc + toCents(customAmounts[m.userId]),
+        0
+      );
+      const totalCents = toCents(expenseAmount);
+      if (sumCents <= 0 && totalCents <= 0) {
+        return "請輸入各成員分攤金額或總金額";
+      }
+      if (totalCents > 0 && Math.abs(sumCents - totalCents) > 1) {
+        return `各別金額加總與總金額不一致`;
+      }
+    }
+    return "";
+  }, [
+    showAddExpense,
+    expenseTitle,
+    expenseCurrency,
+    effectiveRate,
+    splitMode,
+    expenseAmount,
+    selectedParticipantIds,
+    customAmounts,
+    members,
+  ]);
 
   function buildAllRemindersText() {
     if (!activeGroup || transfers.length === 0) return "";
@@ -2259,12 +2349,8 @@ export default function App() {
                       e.preventDefault();
                       setExpenseFormError("");
 
-                      if (!expenseTitle.trim()) {
-                        setExpenseFormError("請輸入項目名稱");
-                        return;
-                      }
-                      if (expenseCurrency !== "TWD" && effectiveRate <= 0) {
-                        setExpenseFormError("匯率必須大於 0");
+                      if (liveExpenseValidationError) {
+                        setExpenseFormError(liveExpenseValidationError);
                         return;
                       }
 
@@ -2276,35 +2362,13 @@ export default function App() {
 
                       try {
                         if (splitMode === "equal") {
-                          const rawForeignTotal = Number(expenseAmount);
-                          if (
-                            !Number.isFinite(rawForeignTotal) ||
-                            rawForeignTotal <= 0
-                          ) {
-                            setExpenseFormError("消費金額必須大於 0");
-                            return;
-                          }
-                          if (selectedParticipantIds.length === 0) {
-                            setExpenseFormError("請至少勾選一位參與分攤的成員");
-                            return;
-                          }
-
+                          const rawForeignTotal = roundByCurrency(
+                            Number(expenseAmount),
+                            expenseCurrency
+                          );
                           const convertedTwdTotal = fromCents(
                             Math.round(rawForeignTotal * effectiveRate * 100)
                           );
-                          if (convertedTwdTotal <= 0) {
-                            setExpenseFormError("換算後台幣金額必須大於 0");
-                            return;
-                          }
-                          if (convertedTwdTotal > MAX_EXPENSE_AMOUNT_TWD) {
-                            setExpenseFormError(
-                              `單筆金額不可超過 ${formatNTD(
-                                MAX_EXPENSE_AMOUNT_TWD
-                              )}`
-                            );
-                            return;
-                          }
-
                           const foreignSuffix =
                             expenseCurrency !== "TWD"
                               ? ` (${formatForeignAmount(
@@ -2340,7 +2404,10 @@ export default function App() {
                           const rawCustomList = members.map((m) => ({
                             userId: m.userId,
                             displayName: m.displayName,
-                            rawAmount: toSafeNumber(customAmounts[m.userId]),
+                            rawAmount: roundByCurrency(
+                              toSafeNumber(customAmounts[m.userId]),
+                              expenseCurrency
+                            ),
                           }));
                           const rawSum = fromCents(
                             rawCustomList.reduce(
@@ -2349,28 +2416,11 @@ export default function App() {
                             )
                           );
                           const rawFinalTotal = expenseAmount
-                            ? Number(expenseAmount)
+                            ? roundByCurrency(
+                                Number(expenseAmount),
+                                expenseCurrency
+                              )
                             : rawSum;
-
-                          if (
-                            !Number.isFinite(rawFinalTotal) ||
-                            rawFinalTotal <= 0
-                          ) {
-                            setExpenseFormError("請輸入有效的總金額或各成員金額");
-                            return;
-                          }
-                          if (Math.abs(rawSum - rawFinalTotal) > 0.01) {
-                            setExpenseFormError(
-                              `各別金額加總（${formatForeignAmount(
-                                expenseCurrency,
-                                rawSum
-                              )}）與總金額（${formatForeignAmount(
-                                expenseCurrency,
-                                rawFinalTotal
-                              )}）不一致`
-                            );
-                            return;
-                          }
 
                           const customListTwd = rawCustomList.map((item) => ({
                             userId: item.userId,
@@ -2385,15 +2435,6 @@ export default function App() {
                               0
                             )
                           );
-                          if (finalTotalTwd > MAX_EXPENSE_AMOUNT_TWD) {
-                            setExpenseFormError(
-                              `單筆金額不可超過 ${formatNTD(
-                                MAX_EXPENSE_AMOUNT_TWD
-                              )}`
-                            );
-                            return;
-                          }
-
                           const foreignSuffix =
                             expenseCurrency !== "TWD"
                               ? ` (${formatForeignAmount(
@@ -2442,7 +2483,7 @@ export default function App() {
                       {editingExpenseId ? "編輯帳目" : "新增一筆帳目"}
                     </h3>
 
-                    {expenseFormError && (
+                    {(expenseFormError || liveExpenseValidationError) && (
                       <div
                         style={{
                           marginBottom: "0.75rem",
@@ -2454,7 +2495,7 @@ export default function App() {
                           fontSize: "0.86rem",
                         }}
                       >
-                        {expenseFormError}
+                        {expenseFormError || liveExpenseValidationError}
                       </div>
                     )}
 
@@ -2479,9 +2520,9 @@ export default function App() {
                       />
                       <input
                         type="number"
-                        min="0.01"
+                        min={getCurrencyStep(expenseCurrency)}
                         max={MAX_EXPENSE_AMOUNT_TWD}
-                        step="any"
+                        step={getCurrencyStep(expenseCurrency)}
                         className="input-dark"
                         placeholder={
                           splitMode === "exact"
@@ -2579,13 +2620,20 @@ export default function App() {
                             ? `折合台幣：${formatNTD(
                                 fromCents(
                                   Math.round(
-                                    toSafeNumber(expenseAmount) *
+                                    roundByCurrency(
+                                      expenseAmount,
+                                      expenseCurrency
+                                    ) *
                                       effectiveRate *
                                       100
                                   )
                                 )
                               )}（四捨五入至小數點後兩位結算）`
-                            : `請輸入 ${expenseCurrency} 金額，系統將自動換算成台幣並四捨五入至小數兩位記帳`}
+                            : `請輸入 ${expenseCurrency} 金額（${
+                                ZERO_DECIMAL_CURRENCIES.has(expenseCurrency)
+                                  ? "僅限整數"
+                                  : "最多小數兩位"
+                              }），系統將自動換算成台幣記帳`}
                           {rateMeta.isLive && rateMeta.updatedAt
                             ? ` ・ 即時匯率更新於 ${rateMeta.updatedAt}`
                             : ""}
@@ -2715,8 +2763,9 @@ export default function App() {
                         }}
                       >
                         {members.map((m) => {
-                          const rawMemberVal = toSafeNumber(
-                            customAmounts[m.userId]
+                          const rawMemberVal = roundByCurrency(
+                            toSafeNumber(customAmounts[m.userId]),
+                            expenseCurrency
                           );
                           return (
                             <div
@@ -2754,7 +2803,7 @@ export default function App() {
                               <input
                                 type="number"
                                 min="0"
-                                step="any"
+                                step={getCurrencyStep(expenseCurrency)}
                                 className="input-dark"
                                 style={{ maxWidth: "150px", textAlign: "right" }}
                                 placeholder={`0 (${expenseCurrency})`}
@@ -2772,8 +2821,7 @@ export default function App() {
 
                         {(() => {
                           const enteredSumCents = members.reduce(
-                            (acc, m) =>
-                              acc + toCents(customAmounts[m.userId]),
+                            (acc, m) => acc + toCents(customAmounts[m.userId]),
                             0
                           );
                           const enteredSum = fromCents(enteredSumCents);
@@ -2843,7 +2891,14 @@ export default function App() {
                     )}
 
                     <div style={{ display: "flex", gap: "0.5rem" }}>
-                      <button type="submit" className="btn btn-primary">
+                      <button
+                        type="submit"
+                        className="btn btn-primary"
+                        disabled={Boolean(liveExpenseValidationError)}
+                        style={{
+                          opacity: liveExpenseValidationError ? 0.55 : 1,
+                        }}
+                      >
                         {editingExpenseId ? "儲存變更" : "確認新增"}
                       </button>
                       {editingExpenseId && (
@@ -3820,7 +3875,12 @@ export default function App() {
                     <button
                       type="submit"
                       className="btn btn-secondary"
-                      style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+                      disabled={!guestNameInput.trim()}
+                      style={{
+                        whiteSpace: "nowrap",
+                        flexShrink: 0,
+                        opacity: !guestNameInput.trim() ? 0.55 : 1,
+                      }}
                     >
                       ＋ 加入
                     </button>
@@ -4161,7 +4221,12 @@ export default function App() {
                   >
                     取消
                   </button>
-                  <button type="submit" className="btn btn-primary">
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={!groupName.trim()}
+                    style={{ opacity: !groupName.trim() ? 0.55 : 1 }}
+                  >
                     建立
                   </button>
                 </div>
@@ -4234,7 +4299,12 @@ export default function App() {
                   >
                     取消
                   </button>
-                  <button type="submit" className="btn btn-primary">
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={!inviteCodeInput.trim()}
+                    style={{ opacity: !inviteCodeInput.trim() ? 0.55 : 1 }}
+                  >
                     加入
                   </button>
                 </div>
