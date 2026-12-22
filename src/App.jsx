@@ -956,10 +956,10 @@ export default function App() {
     });
 
     const oweOthers = peers
-      .filter((p) => p.net < -0.01 || p.reportedByMeCount > 0)
+      .filter((p) => p.net < -0.01)
       .sort((a, b) => Math.abs(b.net) - Math.abs(a.net));
     const othersOweMe = peers
-      .filter((p) => p.net > 0.01 || p.waitingMyConfirmCount > 0)
+      .filter((p) => p.net > 0.01)
       .sort((a, b) => b.net - a.net);
 
     const totalOweOthers = Number(
@@ -1573,12 +1573,15 @@ export default function App() {
                                 padding: "0.3rem 0.65rem",
                                 fontSize: "0.8rem",
                               }}
-                              disabled={settlingPeerKey === p.peerKey}
+                              disabled={
+                                settlingPeerKey === p.peerKey ||
+                                p.groupItems.length === 0
+                              }
                               onClick={() => handleConfirmPeerAcrossGroups(p)}
                             >
                               {settlingPeerKey === p.peerKey
                                 ? "結清中..."
-                                : p.waitingMyConfirmCount > 0
+                                : p.groupItems.some((item) => item.pendingItem)
                                 ? `確認收到款項（${p.groupItems.length}筆）`
                                 : `一鍵結清（${p.groupItems.length}筆）`}
                             </button>
