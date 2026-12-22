@@ -790,6 +790,28 @@ export default function App() {
         }
 
         const u = await initLiffAndGetUser();
+        const cleanUrl = new URL(window.location.href);
+        const sensitiveParams = [
+          "code",
+          "state",
+          "liffClientId",
+          "liffRedirectUri",
+          "liff.state",
+        ];
+        let hasSensitiveParam = false;
+        sensitiveParams.forEach((param) => {
+          if (cleanUrl.searchParams.has(param)) {
+            cleanUrl.searchParams.delete(param);
+            hasSensitiveParam = true;
+          }
+        });
+        if (hasSensitiveParam) {
+          window.history.replaceState(
+            {},
+            document.title,
+            cleanUrl.pathname + cleanUrl.search + cleanUrl.hash
+          );
+        }
         if (u) {
           let mergedUser = { ...u };
           try {
