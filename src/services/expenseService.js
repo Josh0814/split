@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  getDoc,
   getDocs,
   writeBatch,
   query,
@@ -178,15 +179,20 @@ export async function getGroupSplitDetails(groupId) {
 }
 
 /**
- * 刪除單筆消費紀錄及其對應的所有分攤明細
+ * 刪除單筆消費紀錄及其對應的所有分攤明細；
+ * 若刪除後該群組已無任何帳目，一併清除該群組的結清紀錄避免餘額反轉鎖死 (BUG-01)
  */
 export async function deleteExpense(expenseId) {
   if (!expenseId) {
     throw new Error("缺少帳目 ID。");
   }
 
+  const expenseRef = doc(db, "expenses", expenseId);
+  const expenseSnap = await getDoc(expenseRef);
+  const groupId = expenseSnap.exists() ? expenseSnap.data().groupId : null;
+
   const batch = writeBatch(db);
-  batch.delete(doc(db, "expenses", expenseId));
+  batch.delete(expenseRef);
 
   const splitQuery = query(
     collection(db, "splitDetails"),
@@ -196,6 +202,24 @@ export async function deleteExpense(expenseId) {
   splitSnap.docs.forEach((d) => {
     batch.delete(d.ref);
   });
+
+  if (groupId) {
+    const remainingExpensesSnap = await getDocs(
+      query(collection(db, "expenses"), where("groupId", "==", groupId))
+    );
+    const hasOtherExpenses = remainingExpensesSnap.docs.some(
+      (d) => d.id !== expenseId
+    );
+
+    if (!hasOtherExpenses) {
+      const settlementsSnap = await getDocs(
+        query(collection(db, "settlements"), where("groupId", "==", groupId))
+      );
+      settlementsSnap.docs.forEach((d) => {
+        batch.delete(d.ref);
+      });
+    }
+  }
 
   await batch.commit();
 }

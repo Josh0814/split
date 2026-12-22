@@ -28,6 +28,7 @@ import {
   updateUserPaymentLink,
   recordSettlement,
   confirmSettlement,
+  deleteSettlement,
   getGroupSettlements,
   calculateSuggestedTransfers,
 } from "./services/settlementService";
@@ -2986,14 +2987,55 @@ export default function App() {
                                 </button>
                               ) : isPayer ? (
                                 pendingSettlement ? (
-                                  <span
+                                  <div
                                     style={{
-                                      fontSize: "0.82rem",
-                                      color: "#93c5fd",
+                                      display: "flex",
+                                      alignItems: "center",
+                                      gap: "0.45rem",
+                                      flexWrap: "wrap",
                                     }}
                                   >
-                                    已回報轉帳，等待 {t.toUserName} 確認
-                                  </span>
+                                    <span
+                                      style={{
+                                        fontSize: "0.82rem",
+                                        color: "#93c5fd",
+                                      }}
+                                    >
+                                      已回報轉帳，等待 {t.toUserName} 確認
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="btn btn-secondary"
+                                      style={{
+                                        fontSize: "0.78rem",
+                                        padding: "0.25rem 0.6rem",
+                                        borderColor: "rgba(248, 113, 113, 0.5)",
+                                        color: "#fca5a5",
+                                      }}
+                                      onClick={async () => {
+                                        try {
+                                          await deleteSettlement(
+                                            pendingSettlement.id
+                                          );
+                                          setActionMsg(
+                                            "已取消「我已轉帳」回報"
+                                          );
+                                          await openGroup(
+                                            activeGroup,
+                                            user,
+                                            "settle"
+                                          );
+                                          await loadGroupsAndStats(user.userId);
+                                        } catch (err) {
+                                          setActionMsg(
+                                            err.message || "取消回報失敗"
+                                          );
+                                        }
+                                      }}
+                                    >
+                                      取消回報
+                                    </button>
+                                  </div>
                                 ) : (
                                   <button
                                     type="button"
