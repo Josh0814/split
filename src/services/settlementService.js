@@ -4,6 +4,7 @@ import {
   setDoc,
   addDoc,
   updateDoc,
+  deleteDoc,
   getDocs,
   query,
   where,
@@ -77,6 +78,14 @@ export async function confirmSettlement(settlementId) {
     status: "confirmed",
     confirmedAt: serverTimestamp(),
   });
+}
+
+/**
+ * 刪除/取消一筆結算紀錄（用於取消「我已轉帳」回報或復原結清）
+ */
+export async function deleteSettlement(settlementId) {
+  if (!settlementId) throw new Error("找不到結算紀錄 ID");
+  await deleteDoc(doc(db, "settlements", settlementId));
 }
 
 /**
