@@ -2973,6 +2973,13 @@ export default function App() {
                                   type="button"
                                   className="btn btn-success"
                                   onClick={async () => {
+                                    const confirmed = window.confirm(
+                                      `確定已收到「${t.fromUserName}」的 ${formatNTD(
+                                        t.amount
+                                      )} 並標記為已結清嗎？`
+                                    );
+                                    if (!confirmed) return;
+
                                     try {
                                       if (pendingSettlement?.id) {
                                         await confirmSettlement(
@@ -3353,6 +3360,97 @@ export default function App() {
                       </div>
                     ))}
                   </div>
+
+                  {settlements.some((st) => st.status === "confirmed") && (
+                    <div
+                      style={{
+                        marginTop: "1.25rem",
+                        paddingTop: "1rem",
+                        borderTop: "1px solid #232730",
+                      }}
+                    >
+                      <h3 style={{ marginTop: 0, marginBottom: "0.65rem" }}>
+                        已結清紀錄
+                      </h3>
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "0.55rem",
+                        }}
+                      >
+                        {settlements
+                          .filter((st) => st.status === "confirmed")
+                          .map((st) => {
+                            const canUndo =
+                              user?.userId &&
+                              (user.userId === st.toUserId ||
+                                user.userId === st.fromUserId);
+                            return (
+                              <div
+                                key={st.id}
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  alignItems: "center",
+                                  gap: "0.5rem",
+                                  padding: "0.55rem 0.7rem",
+                                  borderRadius: "8px",
+                                  backgroundColor: "#0f1115",
+                                  border: "1px solid #232730",
+                                  fontSize: "0.86rem",
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <span>
+                                  <strong>{st.fromUserName}</strong> →{" "}
+                                  <strong>{st.toUserName}</strong>{" "}
+                                  <strong style={{ color: "#22c58b" }}>
+                                    {formatNTD(st.amount)}
+                                  </strong>
+                                </span>
+                                {canUndo && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    style={{
+                                      padding: "0.2rem 0.55rem",
+                                      fontSize: "0.76rem",
+                                      color: "#f87171",
+                                      borderColor: "rgba(248,113,113,0.4)",
+                                    }}
+                                    onClick={async () => {
+                                      const ok = window.confirm(
+                                        `確定要復原「${st.fromUserName} → ${st.toUserName}（${formatNTD(
+                                          st.amount
+                                        )}）」的結清紀錄嗎？復原後將重新計算雙方餘額。`
+                                      );
+                                      if (!ok) return;
+                                      try {
+                                        await deleteSettlement(st.id);
+                                        setActionMsg("已復原該筆結清紀錄");
+                                        await openGroup(
+                                          activeGroup,
+                                          user,
+                                          "settle"
+                                        );
+                                        await loadGroupsAndStats(user.userId);
+                                      } catch (err) {
+                                        setActionMsg(
+                                          err.message || "復原結清失敗"
+                                        );
+                                      }
+                                    }}
+                                  >
+                                    復原結清
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
