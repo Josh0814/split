@@ -3745,22 +3745,29 @@ export default function App() {
                                 <div
                                   style={{
                                     display: "flex",
-                                    justifyContent: "flex-end",
+                                    justifyContent: "space-between",
                                     alignItems: "center",
                                     gap: "0.5rem",
                                     flexWrap: "wrap",
                                   }}
                                 >
-                                  <span
+                                  <div
                                     style={{
-                                      fontSize: "0.8rem",
-                                      color: "#9ca3af",
-                                      whiteSpace: "nowrap",
+                                      display: "flex",
+                                      alignItems: "center",
+                                      gap: "0.45rem",
                                     }}
                                   >
-                                    實收 NT$
-                                  </span>
-                                  <input
+                                    <span
+                                      style={{
+                                        fontSize: "0.8rem",
+                                        color: "#9ca3af",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                    >
+                                      實收 NT$
+                                    </span>
+                                    <input
                                     type="number"
                                     min="1"
                                     max={t.amount}
@@ -3785,7 +3792,8 @@ export default function App() {
                                           e.target.value,
                                       }))
                                     }
-                                  />
+                                    />
+                                  </div>
                                   <button
                                     type="button"
                                     className="btn btn-success"
