@@ -67,6 +67,11 @@ function roundByCurrency(amount, code) {
     : Number(n.toFixed(2));
 }
 
+// 金額輸入不顯示無意義的前導零（05151 -> 5151），但保留 0 與 0.5
+function stripLeadingZeros(value) {
+  return String(value).replace(/^0+(?=\d)/, "");
+}
+
 function toSafeNumber(val) {
   const num = Number(val);
   if (!Number.isFinite(num)) return 0;
@@ -2942,7 +2947,7 @@ export default function App() {
                         min={getCurrencyStep(expenseCurrency)}
                         max={MAX_EXPENSE_AMOUNT_TWD}
                         step={getCurrencyStep(expenseCurrency)}
-                        className="input-dark"
+                        className={`input-dark${ZERO_DECIMAL_CURRENCIES.has(expenseCurrency) || expenseCurrency === "TWD" ? " no-spinner" : ""}`}
                         placeholder={
                           splitMode === "exact"
                             ? `總金額 (${expenseCurrency}，可留空)`
@@ -2950,7 +2955,7 @@ export default function App() {
                         }
                         value={expenseAmount}
                         onChange={(e) => {
-                          setExpenseAmount(e.target.value);
+                          setExpenseAmount(stripLeadingZeros(e.target.value));
                           setExpenseFormError("");
                         }}
                         required={splitMode === "equal"}
@@ -3207,14 +3212,14 @@ export default function App() {
                                 type="number"
                                 min="0"
                                 step={getCurrencyStep(expenseCurrency)}
-                                className="input-dark"
+                                className={`input-dark${ZERO_DECIMAL_CURRENCIES.has(expenseCurrency) || expenseCurrency === "TWD" ? " no-spinner" : ""}`}
                                 style={{ maxWidth: "150px", textAlign: "right" }}
                                 placeholder={`0 (${expenseCurrency})`}
                                 value={customAmounts[m.userId] ?? ""}
                                 onChange={(e) =>
                                   setCustomAmounts((prev) => ({
                                     ...prev,
-                                    [m.userId]: e.target.value,
+                                    [m.userId]: stripLeadingZeros(e.target.value),
                                   }))
                                 }
                               />
@@ -3857,7 +3862,7 @@ export default function App() {
                                     min="1"
                                     max={t.amount}
                                     step="1"
-                                    className="input-dark"
+                                    className="input-dark no-spinner"
                                     style={{
                                       width: "100px",
                                       textAlign: "right",
@@ -3874,7 +3879,7 @@ export default function App() {
                                       setPartialAmounts((prev) => ({
                                         ...prev,
                                         [`${t.fromUserId}_${t.toUserId}`]:
-                                          e.target.value,
+                                          stripLeadingZeros(e.target.value),
                                       }))
                                     }
                                     />
