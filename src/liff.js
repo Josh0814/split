@@ -48,8 +48,16 @@ export async function initLiffAndGetUser() {
       const data = await res.json();
       if (res.ok && data.token) {
         await signInWithCustomToken(auth, data.token);
+        sessionStorage.removeItem("auth_bridge_retried");
       } else {
         console.warn("auth bridge failed", data);
+        // ID token 過期時重新登入取得新 token（只試一次避免迴圈）
+        if (!sessionStorage.getItem("auth_bridge_retried")) {
+          sessionStorage.setItem("auth_bridge_retried", "1");
+          liff.logout();
+          liff.login({ redirectUri: window.location.href });
+          return null;
+        }
       }
     }
   } catch (e) {
