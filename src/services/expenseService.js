@@ -10,6 +10,12 @@ import {
 } from "firebase/firestore";
 import { db } from "../firebase";
 
+function localToday() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 /**
  * 新增消費紀錄並建立各成員分攤明細（平均分攤）
  */
@@ -21,6 +27,8 @@ export async function addExpenseWithEqualSplit({
   participants,
   expenseDate,
   receiptImage,
+  originalCurrency,
+  originalAmount,
 }) {
   const numericAmount = Number(amount);
   if (!title.trim()) {
@@ -44,8 +52,9 @@ export async function addExpenseWithEqualSplit({
     paidByName: payer.displayName,
     splitType: "equal",
     participantIds: participants.map((p) => p.userId),
-    expenseDate: expenseDate || new Date().toISOString().slice(0, 10),
+    expenseDate: expenseDate || localToday(),
     ...(receiptImage ? { receiptImage } : {}),
+    ...(originalCurrency ? { originalCurrency, originalAmount } : {}),
     createdAt: serverTimestamp(),
   });
 
@@ -87,6 +96,8 @@ export async function addExpenseWithCustomSplit({
   customSplits,
   expenseDate,
   receiptImage,
+  originalCurrency,
+  originalAmount,
 }) {
   const numericAmount = Number(amount);
   if (!title.trim()) {
@@ -128,8 +139,9 @@ export async function addExpenseWithCustomSplit({
     paidByName: payer.displayName,
     splitType: "exact",
     participantIds: validSplits.map((s) => s.userId),
-    expenseDate: expenseDate || new Date().toISOString().slice(0, 10),
+    expenseDate: expenseDate || localToday(),
     ...(receiptImage ? { receiptImage } : {}),
+    ...(originalCurrency ? { originalCurrency, originalAmount } : {}),
     createdAt: serverTimestamp(),
   });
 
@@ -166,6 +178,8 @@ export async function updateExpense({
   customSplits = [],
   expenseDate,
   receiptImage,
+  originalCurrency,
+  originalAmount,
 }) {
   if (!expenseId) {
     throw new Error("缺少帳目 ID。");
@@ -203,6 +217,7 @@ export async function updateExpense({
       participantIds: participants.map((p) => p.userId),
       ...(expenseDate ? { expenseDate } : {}),
       ...(receiptImage !== undefined ? { receiptImage } : {}),
+      ...(originalCurrency ? { originalCurrency, originalAmount } : {}),
       updatedAt: serverTimestamp(),
     });
 
@@ -258,6 +273,7 @@ export async function updateExpense({
       participantIds: validSplits.map((s) => s.userId),
       ...(expenseDate ? { expenseDate } : {}),
       ...(receiptImage !== undefined ? { receiptImage } : {}),
+      ...(originalCurrency ? { originalCurrency, originalAmount } : {}),
       updatedAt: serverTimestamp(),
     });
 

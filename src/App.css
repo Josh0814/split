@@ -388,3 +388,42 @@
   color: #fff;
   border-color: #f0542c;
 }
+
+/* 排版整理：手機版與間距 */
+* { box-sizing: border-box; }
+img { max-width: 100%; }
+.btn { white-space: nowrap; }
+.input-dark { width: 100%; }
+@media (max-width: 640px) {
+  .topbar-inner { padding: 0.7rem 0.9rem; flex-wrap: wrap; }
+  .main-container { padding: 1rem 0.85rem 3rem; }
+  .btn { padding: 0.5rem 0.75rem; font-size: 0.85rem; }
+  h1, h2, h3 { line-height: 1.3; }
+}
+
+/* 簡潔版面：資訊層級與呼吸感 */
+body { font-family: -apple-system, "PingFang TC", "Microsoft JhengHei", sans-serif; -webkit-font-smoothing: antialiased; }
+.topbar-inner, .main-container { max-width: 880px; }
+.main-container { padding-top: 1.4rem; }
+.card-surface, .stat-card, .group-card { border-radius: 18px; border-color: rgba(255,255,255,.07); box-shadow: 0 8px 28px rgba(0,0,0,.22); }
+.stat-value { font-size: 1.9rem; }
+.stat-label { letter-spacing: .04em; }
+.summary-grid { gap: .85rem; }
+.groups-grid { gap: .95rem; }
+.group-cover { height: 72px; }
+.tab-bar { border-bottom: none; gap: .4rem; padding: .35rem; background: rgba(255,255,255,.04); border-radius: 14px; }
+.tab-btn { flex: 1; border-radius: 11px; padding: .55rem .5rem; }
+.tab-btn.active { background: #f0542c; color: #fff; border-color: transparent; }
+.btn { border-radius: 12px; min-height: 40px; }
+.input-dark, .select-dark { border-radius: 12px; padding: .7rem .85rem; min-height: 44px; }
+.input-dark:focus, .select-dark:focus { box-shadow: 0 0 0 3px rgba(240,84,44,.22); }
+.modal-box { border-radius: 20px; max-height: 92vh; overflow-y: auto; }
+.chip-btn { border-radius: 999px; }
+@media (max-width: 640px) {
+  .summary-grid { grid-template-columns: 1fr 1fr; }
+  .stat-value { font-size: 1.45rem; }
+  .groups-grid { grid-template-columns: 1fr; }
+  .tab-btn { font-size: .82rem; padding: .5rem .25rem; }
+  .modal-backdrop { align-items: flex-end; padding: 0; }
+  .modal-box { border-radius: 20px 20px 0 0; max-width: none; }
+}

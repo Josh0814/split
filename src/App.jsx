@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { doc, getDoc } from "firebase/firestore";
+import { collection, doc, getDoc, onSnapshot, query, where } from "firebase/firestore";
 import { db } from "./firebase";
 import {
   initLiffAndGetUser,
@@ -15,7 +15,6 @@ import {
   getGroupMembers,
   addGuestMemberToGroup,
   leaveGroup,
-  deleteGroup,
   archiveGroup,
   unarchiveGroup,
   updateGroupDeadline,
@@ -57,9 +56,9 @@ const AVATAR_COLORS = ["#f0542c", "#10b981", "#8b5cf6", "#f59e0b", "#3b82f6"];
 const MAX_EXPENSE_AMOUNT_TWD = 10_000_000;
 
 // BUG-09: 各幣別小數位數規則（JPY / KRW 僅整數，其餘最多 2 位）
-const ZERO_DECIMAL_CURRENCIES = new Set(["TWD", "JPY", "KRW"]);
+const ZERO_DECIMAL_CURRENCIES = new Set(["JPY", "KRW"]);
 function getCurrencyStep(code) {
-  return ZERO_DECIMAL_CURRENCIES.has(code) ? "1" : "0.01";
+  return ZERO_DECIMAL_CURRENCIES.has(code) || code === "TWD" ? "1" : "0.01";
 }
 function roundByCurrency(amount, code) {
   const n = toSafeNumber(amount);
@@ -248,6 +247,22 @@ function splitMemoryKey(groupId, userId) {
   return `split-memory:${groupId}:${userId}`;
 }
 
+
+function normalizePaymentMethods(source) {
+  const list = Array.isArray(source?.paymentMethods) ? source.paymentMethods : [];
+  const cleaned = list.slice(0, 5).map((m, i) => ({
+    id: String(m?.id || `pm_${i}`),
+    label: String(m?.label || "").trim(),
+    account: String(m?.account || "").trim(),
+    qrImage: String(m?.qrImage || ""),
+  })).filter((m) => m.label || m.account || m.qrImage);
+  if (cleaned.length) return cleaned;
+  const link = String(source?.paymentLink || "").trim();
+  const qr = String(source?.paymentQrImage || "");
+  if (link || qr) return [{ id: "pm_legacy", label: "", account: link, qrImage: qr }];
+  return [];
+}
+
 export default function App() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -261,6 +276,8 @@ export default function App() {
   const [members, setMembers] = useState([]);
   const [paymentMap, setPaymentMap] = useState({});
   const [paymentImageMap, setPaymentImageMap] = useState({});
+  const [paymentMethodsMap, setPaymentMethodsMap] = useState({});
+  const [selectedPaymentMethods, setSelectedPaymentMethods] = useState({});
   const [expenses, setExpenses] = useState([]);
   const [splitDetails, setSplitDetails] = useState([]);
   const [settlements, setSettlements] = useState([]);
@@ -283,6 +300,8 @@ export default function App() {
 
   const [paymentLinkInput, setPaymentLinkInput] = useState("");
   const [paymentQrInput, setPaymentQrInput] = useState("");
+  const [paymentMethodsInput, setPaymentMethodsInput] = useState([]);
+  const [activePaymentMethodIdx, setActivePaymentMethodIdx] = useState(0);
   const [processingQr, setProcessingQr] = useState(false);
   const [deadlineInput, setDeadlineInput] = useState("");
   const [savingDeadline, setSavingDeadline] = useState(false);
@@ -292,7 +311,6 @@ export default function App() {
   const [archivingGroup, setArchivingGroup] = useState(false);
   const [expenseSearch, setExpenseSearch] = useState("");
   const [expenseCategoryFilter, setExpenseCategoryFilter] = useState("全部");
-  const [deletingGroup, setDeletingGroup] = useState(false);
 
   const [expenseTitle, setExpenseTitle] = useState("");
   const [expenseAmount, setExpenseAmount] = useState("");
@@ -325,8 +343,46 @@ export default function App() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [modalMode, previewQrData]);
 
-  async function refreshExchangeRates(selectedCode = expenseCurrency) {
-    const res = await fetchRatesToTwd();
+  // 即時同步：群組開啟時訂閱帳目/分攤/結算/成員/紀錄
+  useEffect(() => {
+    if (!activeGroup?.id) return;
+    const gid = activeGroup.id;
+    const subs = [
+      ["expenses", setExpenses],
+      ["splitDetails", setSplitDetails],
+      ["settlements", setSettlements],
+      ["activities", setActivities],
+    ].map(([col, setter]) =>
+      onSnapshot(
+        query(collection(db, col), where("groupId", "==", gid)),
+        (snap) => {
+          const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          if (col === "activities") {
+            rows.sort(
+              (a, b) =>
+                (b.createdAt?.toMillis?.() || 0) -
+                (a.createdAt?.toMillis?.() || 0)
+            );
+          }
+          setter(rows);
+        },
+        () => {}
+      )
+    );
+    const unsubMembers = onSnapshot(
+      query(collection(db, "groupMembers"), where("groupId", "==", gid)),
+      (snap) =>
+        setMembers(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+      () => {}
+    );
+    return () => {
+      subs.forEach((u) => u());
+      unsubMembers();
+    };
+  }, [activeGroup?.id]);
+
+  async function refreshExchangeRates(selectedCode = expenseCurrency, force = false) {
+    const res = await fetchRatesToTwd(force);
     setRateTable(res.rates);
     setRateMeta({ isLive: res.isLive, updatedAt: res.updatedAt });
     if (selectedCode && res.rates[selectedCode]) {
@@ -343,7 +399,7 @@ export default function App() {
       setExchangeRateInput(String(rate));
     }
     // BUG-09: 切換到零小數幣別時，自動四捨五入現有輸入值
-    if (ZERO_DECIMAL_CURRENCIES.has(nextCode)) {
+    if (ZERO_DECIMAL_CURRENCIES.has(nextCode) || nextCode === "TWD") {
       if (expenseAmount) {
         setExpenseAmount(String(Math.round(toSafeNumber(expenseAmount))));
       }
@@ -442,12 +498,14 @@ export default function App() {
     if (!activeGroup || expenses.length === 0) return;
     const escapeCsv = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
     const header = ["日期", "分類", "名稱", "金額(TWD)", "付款人", "分攤人數", "分攤方式"];
+    const safeCell = (v) =>
+      /^[=+\-@]/.test(String(v || "")) ? `'${v}` : v;
     const rows = expenses.map((exp) => [
       exp.expenseDate || formatExpenseDateTime(exp.createdAt).slice(0, 10),
       getExpenseFilterCategory(exp),
-      parseExpenseCategoryAndTitle(exp.title).title,
+      safeCell(parseExpenseCategoryAndTitle(exp.title).title),
       toSafeNumber(exp.amount),
-      exp.paidByName || "",
+      safeCell(exp.paidByName || ""),
       exp.participantIds?.length || 0,
       exp.splitType === "exact" ? "個別分攤" : "平均分攤",
     ]);
@@ -472,8 +530,8 @@ export default function App() {
     const { category, title } = parseExpenseCategoryAndTitle(exp.title);
     setEditingExpenseId(exp.id);
     setExpenseCategory(category);
-    setExpenseTitle(title);
-    setExpenseAmount(String(exp.amount ?? ""));
+    setExpenseTitle(title.replace(/\s*\([A-Z]{3} [\d,]+(?:\.\d+)?\)\s*$/, ""));
+    setExpenseAmount(String(Math.round(Number(exp.amount) || 0)));
     setExpenseCurrency("TWD");
     setExchangeRateInput("1");
     setPaidByUserId(exp.paidBy || exp.payerId || "");
@@ -485,7 +543,7 @@ export default function App() {
       setSplitMode("exact");
       const nextCustom = {};
       relatedSplits.forEach((s) => {
-        nextCustom[s.userId] = String(s.owedAmount ?? "");
+        nextCustom[s.userId] = String(Math.round(Number(s.owedAmount) || 0));
       });
       setCustomAmounts(nextCustom);
       setSelectedParticipantIds(relatedSplits.map((s) => s.userId));
@@ -510,7 +568,7 @@ export default function App() {
       );
       if (byId) return byId.userId || byId.id;
     }
-    if (rawName) {
+    if (!rawId && rawName) {
       const byName = memberList.find((m) => m.displayName === rawName);
       if (byName) return byName.userId || byName.id;
     }
@@ -643,7 +701,25 @@ export default function App() {
       }
     }
 
-    return memberList.map((m) => {
+    const knownKeys = new Set(memberList.map((m) => m.userId || m.id));
+    const phantomNames = {};
+    for (const e of expenseList) {
+      const k = resolveMemberKey(memberList, e.paidBy || e.payerId, e.paidByName || e.payerName);
+      if (k && !knownKeys.has(k)) phantomNames[k] = e.paidByName || e.payerName || "已退出成員";
+    }
+    for (const sp of validSplitList) {
+      const k = resolveMemberKey(memberList, sp.userId, sp.displayName);
+      if (k && !knownKeys.has(k)) phantomNames[k] = sp.displayName || phantomNames[k] || "已退出成員";
+    }
+    const allMembers = [
+      ...memberList,
+      ...Object.entries(phantomNames).map(([userId, displayName]) => ({
+        userId,
+        displayName: `${displayName}（已退出）`,
+        isExited: true,
+      })),
+    ];
+    return allMembers.map((m) => {
       const key = m.userId || m.id;
       const pCents = paidCents[key] || 0;
       const oCents = owedCents[key] || 0;
@@ -661,7 +737,10 @@ export default function App() {
   async function loadMemberPaymentLinks(memberList, currentUser) {
     const map = {};
     const imgMap = {};
+    const methodsMap = {};
     if (currentUser?.userId) {
+      const methods = normalizePaymentMethods(currentUser);
+      if (methods.length) methodsMap[currentUser.userId] = methods;
       if (currentUser.paymentLink) {
         map[currentUser.userId] = currentUser.paymentLink.trim();
       }
@@ -680,6 +759,8 @@ export default function App() {
             const data = snap.data() || {};
             const link = String(data.paymentLink || "").trim();
             const qrImg = String(data.paymentQrImage || "").trim();
+            const methods = normalizePaymentMethods(data);
+            if (methods.length) methodsMap[m.userId] = methods;
             if (link) map[m.userId] = link;
             if (qrImg) imgMap[m.userId] = qrImg;
           }
@@ -691,6 +772,7 @@ export default function App() {
 
     setPaymentMap(map);
     setPaymentImageMap(imgMap);
+    setPaymentMethodsMap(methodsMap);
   }
 
   async function loadGroupsAndStats(userId, currentUserObj = user) {
@@ -711,10 +793,7 @@ export default function App() {
             getGroupSettlements(g.id),
           ]);
           const bal = calcBalances(mList, eList, spList, stList);
-          const myMember = bal.find(
-            (b) =>
-              b.userId === userId || (myName && b.displayName === myName)
-          );
+          const myMember = bal.find((b) => b.userId === userId);
           const myNet = toSafeNumber(myMember?.net);
           const groupTransfers = calculateSuggestedTransfers(bal);
 
@@ -783,7 +862,9 @@ export default function App() {
 
   async function handleReportTransferAcrossGroups(peer) {
     if (!user || !peer || settlingPeerKey) return;
-    const relatedTransfers = peer.groupItems || [];
+    const relatedTransfers = (peer.groupItems || []).filter(
+      (i) => i.direction === "i_owe"
+    );
     if (relatedTransfers.length === 0) return;
 
     const confirmed = window.confirm(
@@ -834,36 +915,26 @@ export default function App() {
 
   async function handleConfirmPeerAcrossGroups(peer) {
     if (!user || !peer || settlingPeerKey) return;
-    const pendingItems = (peer.groupItems || [])
-      .map((item) => item.pendingItem)
-      .filter((st) => st && st.id);
-
+    const items = (peer.groupItems || []).filter(
+      (i) => i.direction === "owes_me"
+    );
+    if (items.length === 0) return;
+    const total = items.reduce((sum, i) => sum + i.amount, 0);
+    const lines = items
+      .map((i) => `・${i.groupName}：${formatNTD(i.amount)}`)
+      .join("\n");
     const confirmed = window.confirm(
-      `確定要確認收到「${peer.peerName}」在跨群組往來（${
-        peer.net > 0
-          ? `${peer.peerName} 欠你 ${formatNTD(peer.net)}`
-          : `涉及 ${
-              new Set((peer.groupItems || []).map((r) => r.groupId)).size
-            } 個群組`
-      }）的款項並標記為已結清嗎？`
+      `確定要確認收到「${peer.peerName}」的款項並標記為已結清嗎？\n${lines}\n合計 ${formatNTD(total)}`
     );
     if (!confirmed) return;
-
     setSettlingPeerKey(peer.peerKey);
     try {
-      for (const st of pendingItems) {
-        await confirmSettlement(st.id);
-        logAct(
-          "settlement_confirm",
-          `確認收到 ${st.fromUserName} 的款項`,
-          st.amount,
-          st.groupId
-        );
-      }
-
-      const confirmedPendingIds = new Set(pendingItems.map((st) => st.id));
-      for (const item of peer.groupItems || []) {
-        if (!item.pendingItem || !confirmedPendingIds.has(item.pendingItem.id)) {
+      for (const item of items) {
+        const pending = item.pendingItem;
+        if (pending?.id && Math.abs(pending.amount - item.amount) < 0.01) {
+          await confirmSettlement(pending.id);
+        } else {
+          if (pending?.id) await deleteSettlement(pending.id);
           await recordSettlement({
             groupId: item.groupId,
             fromUserId: item.fromUserId,
@@ -873,19 +944,16 @@ export default function App() {
             amount: item.amount,
             status: "confirmed",
           });
-          logAct(
-            "settlement_confirm",
-            `確認收到 ${item.fromUserName} 的款項`,
-            item.amount,
-            item.groupId
-          );
         }
+        logAct(
+          "settlement_confirm",
+          `確認收到 ${item.fromUserName} 的款項`,
+          item.amount,
+          item.groupId
+        );
       }
-
       setActionMsg(
-        `已確認並一併結清你與「${peer.peerName}」在 ${
-          new Set((peer.groupItems || []).map((r) => r.groupId)).size
-        } 個群組的轉帳紀錄！`
+        `已確認收到「${peer.peerName}」合計 ${formatNTD(total)} 並標記為已結清！`
       );
       await loadGroupsAndStats(user.userId, user);
       if (activeGroup) {
@@ -986,13 +1054,19 @@ export default function App() {
 
   async function handleDeleteExpense(exp) {
     if (!activeGroup || !user || !exp?.id) return;
+    const hasSettlements = settlements.length > 0;
     const confirmed = window.confirm(
-      `確定要刪除「${exp.title}（${formatNTD(exp.amount)}）」嗎？刪除後分攤與結算會自動重新計算。`
+      hasSettlements
+        ? `確定要刪除「${exp.title}（${formatNTD(exp.amount)}）」嗎？此群組已有結算紀錄，刪除帳目會一併清除本群組的結算紀錄並重新計算餘額，無法復原。`
+        : `確定要刪除「${exp.title}（${formatNTD(exp.amount)}）」嗎？刪除後分攤與結算會自動重新計算。`
     );
     if (!confirmed) return;
 
     try {
       await deleteExpense(exp.id);
+      if (hasSettlements) {
+        await Promise.all(settlements.map((st) => deleteSettlement(st.id)));
+      }
       logAct("expense_delete", `刪除帳目「${exp.title}」`, exp.amount);
       if (editingExpenseId === exp.id) {
         resetExpenseForm();
@@ -1100,33 +1174,6 @@ export default function App() {
     }
   }
 
-  // BUG-04: 刪除整個群組
-  async function handleDeleteGroup() {
-    if (!activeGroup || !user || deletingGroup) return;
-
-    const confirmed = window.confirm(
-      `⚠️ 確定要「永久刪除」整個群組「${activeGroup.name}」嗎？\n此動作將一併刪除所有成員、帳目、分攤明細與結算紀錄，且無法復原！`
-    );
-    if (!confirmed) return;
-
-    setDeletingGroup(true);
-    try {
-      const deletedName = activeGroup.name;
-      await deleteGroup(activeGroup.id);
-      setActiveGroup(null);
-      setMembers([]);
-      setExpenses([]);
-      setSplitDetails([]);
-      setSettlements([]);
-      await loadGroupsAndStats(user.userId);
-      setActionMsg(`已永久刪除群組「${deletedName}」及其所有資料`);
-    } catch (err) {
-      setActionMsg(err.message || "刪除群組失敗，請稍後再試");
-    } finally {
-      setDeletingGroup(false);
-    }
-  }
-
   async function handleCopyText(text, successMsg) {
     try {
       if (navigator.clipboard?.writeText) {
@@ -1191,6 +1238,7 @@ export default function App() {
                 ...mergedUser,
                 paymentLink: d.paymentLink || mergedUser.paymentLink || "",
                 paymentQrImage: d.paymentQrImage || "",
+                paymentMethods: normalizePaymentMethods(d),
               };
             }
           } catch {
@@ -1200,6 +1248,7 @@ export default function App() {
           setUser(mergedUser);
           setPaymentLinkInput(mergedUser.paymentLink || "");
           setPaymentQrInput(mergedUser.paymentQrImage || "");
+          setPaymentMethodsInput(normalizePaymentMethods(mergedUser));
 
           const pending = sessionStorage.getItem("pendingInviteCode");
           if (pending) {
@@ -1243,9 +1292,7 @@ export default function App() {
     const myName = (user.displayName || "").trim();
     const peerMap = new Map();
 
-    const isMe = (uid, uname) =>
-      (myId && uid === myId) ||
-      (myName && String(uname || "").trim() === myName);
+    const isMe = (uid) => Boolean(myId && uid === myId);
 
     const ensurePeer = (otherId, otherName) => {
       const cleanName = otherName || otherId || "未知成員";
@@ -1474,6 +1521,9 @@ export default function App() {
       ) {
         return `${expenseCurrency} 僅支援整數金額`;
       }
+      if (expenseCurrency === "TWD" && !Number.isInteger(amt)) {
+        return "TWD 僅支援整數金額";
+      }
       if (amt * effectiveRate > MAX_EXPENSE_AMOUNT_TWD) {
         return `單筆金額不可超過 ${formatNTD(MAX_EXPENSE_AMOUNT_TWD)}`;
       }
@@ -1488,6 +1538,17 @@ export default function App() {
       const totalCents = toCents(expenseAmount);
       if (sumCents <= 0 && totalCents <= 0) {
         return "請輸入各成員分攤金額或總金額";
+      }
+      if (
+        (expenseCurrency === "TWD" ||
+          ZERO_DECIMAL_CURRENCIES.has(expenseCurrency)) &&
+        members.some(
+          (m) =>
+            customAmounts[m.userId] &&
+            !Number.isInteger(Number(customAmounts[m.userId]))
+        )
+      ) {
+        return `${expenseCurrency} 僅支援整數金額`;
       }
       if (totalCents > 0 && Math.abs(sumCents - totalCents) > 1) {
         return `各別金額加總與總金額不一致`;
@@ -1551,7 +1612,13 @@ export default function App() {
   if (!user) {
     return (
       <LoginPage
-        onLineLogin={loginWithLiff}
+        onLineLogin={async () => {
+          const u = await loginWithLiff();
+          if (u) {
+            setUser(u);
+            await loadGroupsAndStats(u.userId, u);
+          }
+        }}
         onJoinWithInviteCode={async (code) => {
           sessionStorage.setItem("pendingInviteCode", code);
           await loginWithLiff();
@@ -1641,6 +1708,11 @@ export default function App() {
               onClick={() => {
                 setPaymentLinkInput(user.paymentLink || "");
                 setPaymentQrInput(user.paymentQrImage || "");
+                setPaymentMethodsInput(
+                  normalizePaymentMethods(user).length
+                    ? normalizePaymentMethods(user)
+                    : [{ id: `pm_${Date.now()}`, label: "", account: "", qrImage: "" }]
+                );
                 setModalError("");
                 setModalMode("payment");
               }}
@@ -1809,9 +1881,12 @@ export default function App() {
                         }}
                       >
                         {crossGroupSummary.oweOthers.map((p) => {
+                          const iOweItems = p.groupItems.filter(
+                            (item) => item.direction === "i_owe"
+                          );
                           const allAlreadyReported =
-                            p.groupItems.length > 0 &&
-                            p.groupItems.every((item) => item.pendingItem);
+                            iOweItems.length > 0 &&
+                            iOweItems.every((item) => item.pendingItem);
 
                           return (
                             <div
@@ -2028,8 +2103,8 @@ export default function App() {
                               {settlingPeerKey === p.peerKey
                                 ? "結清中..."
                                 : p.waitingMyConfirmCount > 0
-                                ? `確認收到款項（${p.groupItems.length}筆）`
-                                : `一鍵結清（${p.groupItems.length}筆）`}
+                                ? `確認收到款項（${p.groupItems.filter((i) => i.direction === "owes_me").length}筆）`
+                                : `一鍵結清（${p.groupItems.filter((i) => i.direction === "owes_me").length}筆）`}
                             </button>
                           </div>
                         ))}
@@ -2672,11 +2747,15 @@ export default function App() {
                         return;
                       }
 
-                      const payer =
-                        members.find((m) => m.userId === paidByUserId) || {
-                          userId: user.userId,
-                          displayName: user.displayName,
-                        };
+                      const payer = members.find(
+                        (m) => m.userId === paidByUserId
+                      );
+                      if (!payer) {
+                        setExpenseFormError(
+                          "原付款人已不在群組中，請重新選擇付款人後再儲存"
+                        );
+                        return;
+                      }
 
                       let savedTitle = "";
                       let savedAmount = 0;
@@ -2686,8 +2765,8 @@ export default function App() {
                             Number(expenseAmount),
                             expenseCurrency
                           );
-                          const convertedTwdTotal = fromCents(
-                            Math.round(rawForeignTotal * effectiveRate * 100)
+                          const convertedTwdTotal = Math.round(
+                            rawForeignTotal * effectiveRate
                           );
                           const foreignSuffix =
                             expenseCurrency !== "TWD"
@@ -2713,6 +2792,8 @@ export default function App() {
                               splitType: "equal",
                               participants: parts,
                               receiptImage,
+                              originalCurrency: expenseCurrency,
+                              originalAmount: rawForeignTotal,
                             });
                           } else {
                             await addExpenseWithEqualSplit({
@@ -2722,6 +2803,8 @@ export default function App() {
                               payer,
                               participants: parts,
                               receiptImage: receiptImage || undefined,
+                              originalCurrency: expenseCurrency,
+                              originalAmount: rawForeignTotal,
                             });
                           }
                         } else {
@@ -2749,15 +2832,13 @@ export default function App() {
                           const customListTwd = rawCustomList.map((item) => ({
                             userId: item.userId,
                             displayName: item.displayName,
-                            amount: fromCents(
-                              Math.round(item.rawAmount * effectiveRate * 100)
+                            amount: Math.round(
+                              item.rawAmount * effectiveRate
                             ),
                           }));
-                          const finalTotalTwd = fromCents(
-                            customListTwd.reduce(
-                              (acc, item) => acc + toCents(item.amount),
-                              0
-                            )
+                          const finalTotalTwd = customListTwd.reduce(
+                            (acc, item) => acc + item.amount,
+                            0
                           );
                           const foreignSuffix =
                             expenseCurrency !== "TWD"
@@ -2780,6 +2861,8 @@ export default function App() {
                               splitType: "exact",
                               customSplits: customListTwd,
                               receiptImage,
+                              originalCurrency: expenseCurrency,
+                              originalAmount: rawFinalTotal,
                             });
                           } else {
                             await addExpenseWithCustomSplit({
@@ -2789,6 +2872,8 @@ export default function App() {
                               payer,
                               customSplits: customListTwd,
                               receiptImage: receiptImage || undefined,
+                              originalCurrency: expenseCurrency,
+                              originalAmount: rawFinalTotal,
                             });
                           }
                         }
@@ -2908,17 +2993,9 @@ export default function App() {
                           >
                             1 {expenseCurrency} =
                           </span>
-                          <input
-                            type="number"
-                            min="0.000001"
-                            step="any"
-                            className="input-dark"
-                            style={{ maxWidth: "110px", textAlign: "right" }}
-                            value={exchangeRateInput}
-                            onChange={(e) =>
-                              setExchangeRateInput(e.target.value)
-                            }
-                          />
+                          <strong style={{ color: "#e5e7eb" }}>
+                            {exchangeRateInput}
+                          </strong>
                           <span
                             style={{ fontSize: "0.84rem", color: "#9ca3af" }}
                           >
@@ -2933,7 +3010,7 @@ export default function App() {
                               whiteSpace: "nowrap",
                             }}
                             onClick={() =>
-                              refreshExchangeRates(expenseCurrency)
+                              refreshExchangeRates(expenseCurrency, true)
                             }
                           >
                             更新匯率
@@ -2952,17 +3029,13 @@ export default function App() {
                         >
                           {toSafeNumber(expenseAmount) > 0
                             ? `折合台幣：${formatNTD(
-                                fromCents(
-                                  Math.round(
-                                    roundByCurrency(
-                                      expenseAmount,
-                                      expenseCurrency
-                                    ) *
-                                      effectiveRate *
-                                      100
-                                  )
+                                Math.round(
+                                  roundByCurrency(
+                                    expenseAmount,
+                                    expenseCurrency
+                                  ) * effectiveRate
                                 )
-                              )}（四捨五入至小數點後兩位結算）`
+                              )}（四捨五入至整數台幣結算）`
                             : `請輸入 ${expenseCurrency} 金額（${
                                 ZERO_DECIMAL_CURRENCIES.has(expenseCurrency)
                                   ? "僅限整數"
@@ -3124,11 +3197,7 @@ export default function App() {
                                     >
                                       (≈{" "}
                                       {formatNTD(
-                                        fromCents(
-                                          Math.round(
-                                            rawMemberVal * effectiveRate * 100
-                                          )
-                                        )
+                                        Math.round(rawMemberVal * effectiveRate)
                                       )}
                                       )
                                     </span>
@@ -3163,8 +3232,8 @@ export default function App() {
                           const diff = fromCents(
                             toCents(targetTotal) - enteredSumCents
                           );
-                          const enteredTwdSum = fromCents(
-                            Math.round(enteredSum * effectiveRate * 100)
+                          const enteredTwdSum = Math.round(
+                            enteredSum * effectiveRate
                           );
 
                           return (
@@ -3623,8 +3692,24 @@ export default function App() {
                       }}
                     >
                       {transfers.map((t, idx) => {
-                        const recipientLink = paymentMap[t.toUserId] || "";
-                        const recipientQr = paymentImageMap[t.toUserId] || "";
+                        const recipientMethods =
+                          paymentMethodsMap[t.toUserId] || [];
+                        const selectedMethod =
+                          recipientMethods.find(
+                            (m) =>
+                              m.id ===
+                              selectedPaymentMethods[
+                                `${t.fromUserId}_${t.toUserId}`
+                              ]
+                          ) || recipientMethods[0];
+                        const recipientLink =
+                          selectedMethod?.account ||
+                          paymentMap[t.toUserId] ||
+                          "";
+                        const recipientQr =
+                          selectedMethod?.qrImage ||
+                          paymentImageMap[t.toUserId] ||
+                          "";
                         const isUrl = /^https?:\/\//i.test(recipientLink);
                         const isRecipient = Boolean(
                           user?.userId && user.userId === t.toUserId
@@ -3843,7 +3928,25 @@ export default function App() {
                                       if (!confirmed) return;
 
                                       try {
-                                        if (pendingSettlement?.id && !isPartial) {
+                                        const dupPendings = settlements.filter(
+                                          (st) =>
+                                            st.status === "pending_recipient" &&
+                                            st.fromUserId === t.fromUserId &&
+                                            st.toUserId === t.toUserId &&
+                                            st.id !== pendingSettlement?.id
+                                        );
+                                        await Promise.all(
+                                          dupPendings.map((st) =>
+                                            deleteSettlement(st.id)
+                                          )
+                                        );
+                                        if (
+                                          pendingSettlement?.id &&
+                                          !isPartial &&
+                                          Math.abs(
+                                            pendingSettlement.amount - payAmount
+                                          ) < 0.01
+                                        ) {
                                           await confirmSettlement(
                                             pendingSettlement.id
                                           );
@@ -3963,7 +4066,17 @@ export default function App() {
                                     }}
                                     onClick={async () => {
                                       try {
-                                        await recordSettlement({
+                                        const dup = settlements.some(
+                                            (st) =>
+                                              st.status === "pending_recipient" &&
+                                              st.fromUserId === t.fromUserId &&
+                                              st.toUserId === t.toUserId
+                                          );
+                                          if (dup) {
+                                            setActionMsg("已回報過，等待對方確認");
+                                            return;
+                                          }
+                                          await recordSettlement({
                                           groupId: activeGroup.id,
                                           ...t,
                                           status: "pending_recipient",
@@ -4026,31 +4139,36 @@ export default function App() {
                                   flexWrap: "wrap",
                                 }}
                               >
-                                {recipientQr && (
-                                  <img
-                                    src={recipientQr}
-                                    alt={`${t.toUserName} 收款照片`}
-                                    style={{
-                                      width: "52px",
-                                      height: "52px",
-                                      objectFit: "cover",
-                                      borderRadius: "8px",
-                                      border: "1px solid #374151",
-                                      cursor: "pointer",
-                                      backgroundColor: "#fff",
-                                    }}
-                                    title="點擊放大查看收款照片"
-                                    onClick={() =>
-                                      setPreviewQrData({
-                                        name: t.toUserName,
-                                        image: recipientQr,
-                                        link: recipientLink,
-                                      })
-                                    }
-                                  />
+                                {recipientMethods.length > 1 && (
+                                  <span style={{ display: "flex", gap: "0.35rem", flexWrap: "wrap" }}>
+                                    {recipientMethods.map((m) => (
+                                      <button
+                                        key={m.id}
+                                        type="button"
+                                        className="btn btn-secondary"
+                                        style={{
+                                          padding: "0.15rem 0.55rem",
+                                          fontSize: "0.75rem",
+                                          borderRadius: "999px",
+                                          whiteSpace: "nowrap",
+                                          ...(selectedMethod?.id === m.id
+                                            ? { borderColor: "rgba(34,197,139,0.7)", color: "#6ee7b7" }
+                                            : {}),
+                                        }}
+                                        onClick={() =>
+                                          setSelectedPaymentMethods((prev) => ({
+                                            ...prev,
+                                            [`${t.fromUserId}_${t.toUserId}`]: m.id,
+                                          }))
+                                        }
+                                      >
+                                        {m.label || "收款方式"}
+                                      </button>
+                                    ))}
+                                  </span>
                                 )}
                                 <span style={{ wordBreak: "break-all" }}>
-                                  {t.toUserName} 收款資訊：
+                                  {t.toUserName} 收款資訊{selectedMethod?.label ? `（${selectedMethod.label}）` : ""}：
                                   {recipientLink ? (
                                     <strong style={{ color: "#e5e7eb" }}>
                                       {recipientLink}
@@ -4375,7 +4493,7 @@ export default function App() {
                       gap: "0.55rem",
                     }}
                   >
-                    {activities.map((act) => (
+                    {activities.slice(0, 50).map((act) => (
                       <div
                         key={act.id}
                         style={{
@@ -4768,42 +4886,6 @@ export default function App() {
                       : "退出群組"}
                   </button>
                 </div>
-
-                <div
-                  style={{
-                    marginTop: "1rem",
-                    paddingTop: "1rem",
-                    borderTop: "1px solid #232730",
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                    gap: "0.75rem",
-                  }}
-                >
-                  <div>
-                    <div style={{ fontWeight: 700, color: "#ef4444" }}>
-                      刪除整個群組
-                    </div>
-                    <div style={{ fontSize: "0.84rem", color: "#9ca3af" }}>
-                      永久刪除群組及其所有成員、帳目、分攤明細與結算紀錄（無法復原）
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    disabled={deletingGroup}
-                    style={{
-                      borderColor: "rgba(239,68,68,0.65)",
-                      backgroundColor: "rgba(239,68,68,0.12)",
-                      color: "#fca5a5",
-                      whiteSpace: "nowrap",
-                    }}
-                    onClick={handleDeleteGroup}
-                  >
-                    {deletingGroup ? "刪除中..." : "刪除群組"}
-                  </button>
-                </div>
               </div>
             )}
           </>
@@ -4989,202 +5071,215 @@ export default function App() {
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
+                  const methods = paymentMethodsInput
+                    .slice(0, 5)
+                    .map((m) => ({
+                      ...m,
+                      label: m.label.trim(),
+                      account: m.account.trim(),
+                    }))
+                    .filter((m) => m.label || m.account || m.qrImage);
+                  const totalSize = methods.reduce(
+                    (sum, m) => sum + (m.qrImage?.length || 0),
+                    0
+                  );
+                  if (totalSize > 850000) {
+                    setActionMsg("收款照片總大小過大，請減少照片數量或換小一點的圖");
+                    return;
+                  }
+                  const first = methods[0] || { account: "", qrImage: "" };
                   try {
                     await updateUserPaymentLink(
                       user.userId,
-                      paymentLinkInput,
-                      paymentQrInput
+                      first.account,
+                      first.qrImage,
+                      methods
                     );
                     const updatedUser = {
                       ...user,
-                      paymentLink: paymentLinkInput.trim(),
-                      paymentQrImage: paymentQrInput,
+                      paymentLink: first.account,
+                      paymentQrImage: first.qrImage,
+                      paymentMethods: methods,
                     };
                     setUser(updatedUser);
                     setPaymentMap((prev) => ({
                       ...prev,
-                      [user.userId]: paymentLinkInput.trim(),
+                      [user.userId]: first.account,
                     }));
                     setPaymentImageMap((prev) => ({
                       ...prev,
-                      [user.userId]: paymentQrInput,
+                      [user.userId]: first.qrImage,
+                    }));
+                    setPaymentMethodsMap((prev) => ({
+                      ...prev,
+                      [user.userId]: methods,
                     }));
                     setModalMode(null);
-                    setActionMsg("已更新個人收款資訊與照片！");
+                    setActionMsg("已更新個人收款資訊！");
                   } catch (err) {
                     setActionMsg(err.message || "更新收款資訊失敗");
                   }
                 }}
               >
                 <h3 style={{ marginTop: 0 }}>個人收款資訊</h3>
-                <label
-                  style={{
-                    display: "block",
-                    fontSize: "0.84rem",
-                    color: "#9ca3af",
-                    marginBottom: "0.35rem",
-                  }}
-                >
-                  LINE Pay 連結 / 銀行代碼與帳號
-                </label>
-                <input
-                  type="text"
+                <p style={{ fontSize: "0.82rem", color: "#9ca3af", marginTop: 0 }}>
+                  可存多個轉帳方式（最多 5 筆），結算頁會讓對方切換查看。
+                </p>
+                <select
                   className="input-dark"
-                  style={{ marginBottom: "0.85rem" }}
-                  placeholder="例如：822-123456789012 或 LINE Pay 連結"
-                  value={paymentLinkInput}
-                  onChange={(e) => setPaymentLinkInput(e.target.value)}
-                  autoFocus
-                />
-
-                <label
-                  style={{
-                    display: "block",
-                    fontSize: "0.84rem",
-                    color: "#9ca3af",
-                    marginBottom: "0.4rem",
-                  }}
+                  style={{ marginBottom: "0.75rem", width: "100%" }}
+                  value={Math.min(activePaymentMethodIdx, Math.max(paymentMethodsInput.length - 1, 0))}
+                  onChange={(e) => setActivePaymentMethodIdx(Number(e.target.value))}
                 >
-                  收款 QR Code / 帳戶照片（選填，系統自動壓縮）
-                </label>
-
-                <div
-                  style={{
-                    padding: "0.75rem",
-                    borderRadius: "10px",
-                    backgroundColor: "#0f1115",
-                    border: "1px dashed #374151",
-                    marginBottom: "1rem",
-                    textAlign: "center",
-                  }}
-                >
-                  {paymentQrInput ? (
-                    <div>
-                      <img
-                        src={paymentQrInput}
-                        alt="收款 QR 預覽"
-                        style={{
-                          maxWidth: "200px",
-                          maxHeight: "200px",
-                          borderRadius: "10px",
-                          backgroundColor: "#fff",
-                          padding: "4px",
-                          marginBottom: "0.6rem",
-                        }}
-                      />
-                      <div
-                        style={{
-                          display: "flex",
-                          justifyContent: "center",
-                          gap: "0.5rem",
-                        }}
-                      >
-                        <label
-                          className="btn btn-secondary"
-                          style={{
-                            cursor: "pointer",
-                            fontSize: "0.82rem",
-                            padding: "0.3rem 0.65rem",
-                          }}
-                        >
-                          更換照片
-                          <input
-                            type="file"
-                            accept="image/*"
-                            style={{ display: "none" }}
-                            onChange={async (e) => {
-                              const file = e.target.files?.[0];
-                              if (!file) return;
-                              setProcessingQr(true);
-                              try {
-                                const compressed =
-                                  await compressImageToDataUrl(file);
-                                setPaymentQrInput(compressed);
-                              } catch (err) {
-                                setActionMsg(err.message || "圖片處理失敗");
-                              } finally {
-                                setProcessingQr(false);
-                              }
-                            }}
-                          />
-                        </label>
-                        <button
-                          type="button"
-                          className="btn btn-secondary"
-                          style={{
-                            fontSize: "0.82rem",
-                            padding: "0.3rem 0.65rem",
-                            color: "#f87171",
-                            borderColor: "rgba(248,113,113,0.4)",
-                          }}
-                          onClick={() => setPaymentQrInput("")}
-                        >
-                          移除照片
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <label
-                      style={{
-                        display: "inline-flex",
-                        flexDirection: "column",
-                        alignItems: "center",
-                        gap: "0.35rem",
-                        cursor: "pointer",
-                        color: "#9ca3af",
-                        fontSize: "0.86rem",
-                        padding: "0.5rem 0",
-                      }}
-                    >
-                      <span style={{ fontSize: "1.4rem" }}>📷</span>
-                      <span>
-                        {processingQr
-                          ? "正在壓縮處理照片..."
-                          : "點此選擇 LINE Pay / 銀行 QR Code 照片"}
-                      </span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        style={{ display: "none" }}
-                        onChange={async (e) => {
-                          const file = e.target.files?.[0];
-                          if (!file) return;
-                          setProcessingQr(true);
-                          try {
-                            const compressed = await compressImageToDataUrl(
-                              file
-                            );
-                            setPaymentQrInput(compressed);
-                          } catch (err) {
-                            setActionMsg(err.message || "圖片處理失敗");
-                          } finally {
-                            setProcessingQr(false);
-                          }
-                        }}
-                      />
-                    </label>
-                  )}
-                </div>
-
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "flex-end",
-                    gap: "0.5rem",
-                  }}
-                >
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => setModalMode(null)}
+                  {paymentMethodsInput.map((m, idx) => (
+                    <option key={m.id} value={idx}>
+                      {m.label || `方式 ${idx + 1}`}
+                    </option>
+                  ))}
+                </select>
+                {paymentMethodsInput.map((m, idx) =>
+                  idx !== Math.min(activePaymentMethodIdx, Math.max(paymentMethodsInput.length - 1, 0)) ? null : (
+                  <div
+                    key={m.id}
+                    style={{
+                      padding: "0.75rem",
+                      borderRadius: "10px",
+                      backgroundColor: "#0f1115",
+                      border: "1px solid #232730",
+                      marginBottom: "0.75rem",
+                    }}
                   >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
+                      <strong style={{ fontSize: "0.88rem" }}>方式 {idx + 1}</strong>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: "0.15rem 0.55rem", fontSize: "0.76rem", color: "#f87171", borderColor: "rgba(248,113,113,0.4)" }}
+                        onClick={() =>
+                          setPaymentMethodsInput((prev) => prev.filter((x) => x.id !== m.id))
+                        }
+                      >
+                        刪除
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      className="input-dark"
+                      style={{ marginBottom: "0.5rem" }}
+                      placeholder="名稱／類型（例如：中國信託、LINE Pay、街口支付）"
+                      value={m.label}
+                      onChange={(e) =>
+                        setPaymentMethodsInput((prev) =>
+                          prev.map((x) => (x.id === m.id ? { ...x, label: e.target.value } : x))
+                        )
+                      }
+                    />
+                    <input
+                      type="text"
+                      className="input-dark"
+                      style={{ marginBottom: "0.5rem" }}
+                      placeholder="帳號或連結（例如：822-123456789012）"
+                      value={m.account}
+                      onChange={(e) =>
+                        setPaymentMethodsInput((prev) =>
+                          prev.map((x) => (x.id === m.id ? { ...x, account: e.target.value } : x))
+                        )
+                      }
+                    />
+                    {m.qrImage ? (
+                      <div style={{ textAlign: "center" }}>
+                        <img
+                          src={m.qrImage}
+                          alt="收款 QR 預覽"
+                          style={{ maxWidth: "160px", maxHeight: "160px", borderRadius: "10px", backgroundColor: "#fff", padding: "4px", marginBottom: "0.5rem" }}
+                        />
+                        <div style={{ display: "flex", justifyContent: "center", gap: "0.5rem" }}>
+                          <label className="btn btn-secondary" style={{ cursor: "pointer", fontSize: "0.82rem", padding: "0.3rem 0.65rem" }}>
+                            更換照片
+                            <input
+                              type="file"
+                              accept="image/*"
+                              style={{ display: "none" }}
+                              onChange={async (e) => {
+                                const file = e.target.files?.[0];
+                                if (!file) return;
+                                setProcessingQr(true);
+                                try {
+                                  const compressed = await compressImageToDataUrl(file, 600, 0.7);
+                                  setPaymentMethodsInput((prev) =>
+                                    prev.map((x) => (x.id === m.id ? { ...x, qrImage: compressed } : x))
+                                  );
+                                } catch (err) {
+                                  setActionMsg(err.message || "圖片處理失敗");
+                                } finally {
+                                  setProcessingQr(false);
+                                }
+                              }}
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            style={{ fontSize: "0.82rem", padding: "0.3rem 0.65rem", color: "#f87171", borderColor: "rgba(248,113,113,0.4)" }}
+                            onClick={() =>
+                              setPaymentMethodsInput((prev) =>
+                                prev.map((x) => (x.id === m.id ? { ...x, qrImage: "" } : x))
+                              )
+                            }
+                          >
+                            移除照片
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", cursor: "pointer", color: "#9ca3af", fontSize: "0.84rem" }}>
+                        <span>📷</span>
+                        <span>{processingQr ? "正在壓縮處理照片..." : "加入 QR Code 照片（選填）"}</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          style={{ display: "none" }}
+                          onChange={async (e) => {
+                            const file = e.target.files?.[0];
+                            if (!file) return;
+                            setProcessingQr(true);
+                            try {
+                              const compressed = await compressImageToDataUrl(file, 600, 0.7);
+                              setPaymentMethodsInput((prev) =>
+                                prev.map((x) => (x.id === m.id ? { ...x, qrImage: compressed } : x))
+                              );
+                            } catch (err) {
+                              setActionMsg(err.message || "圖片處理失敗");
+                            } finally {
+                              setProcessingQr(false);
+                            }
+                          }}
+                        />
+                      </label>
+                    )}
+                  </div>
+                  )
+                )}
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ width: "100%", marginBottom: "1rem", borderStyle: "dashed" }}
+                  disabled={paymentMethodsInput.length >= 5}
+                  onClick={() => {
+                    setActivePaymentMethodIdx(paymentMethodsInput.length);
+                    setPaymentMethodsInput((prev) => [
+                      ...prev,
+                      { id: `pm_${Date.now()}`, label: "", account: "", qrImage: "" },
+                    ]);
+                  }}
+                >
+                  ＋ 新增其他轉帳方式（{paymentMethodsInput.length}/5）
+                </button>
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.5rem" }}>
+                  <button type="button" className="btn btn-secondary" onClick={() => setModalMode(null)}>
                     取消
                   </button>
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    disabled={processingQr}
-                  >
+                  <button type="submit" className="btn btn-primary" disabled={processingQr}>
                     儲存
                   </button>
                 </div>

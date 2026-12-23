@@ -18,7 +18,8 @@ import { db } from "../firebase";
 export async function updateUserPaymentLink(
   userId,
   paymentLink,
-  paymentQrImage = undefined
+  paymentQrImage = undefined,
+  paymentMethods = undefined
 ) {
   if (!userId) throw new Error("找不到使用者 ID");
   const payload = {
@@ -27,6 +28,14 @@ export async function updateUserPaymentLink(
   };
   if (paymentQrImage !== undefined) {
     payload.paymentQrImage = paymentQrImage || "";
+  }
+  if (Array.isArray(paymentMethods)) {
+    payload.paymentMethods = paymentMethods.slice(0, 5).map((m, i) => ({
+      id: String(m?.id || `pm_${Date.now()}_${i}`),
+      label: String(m?.label || "").trim(),
+      account: String(m?.account || "").trim(),
+      qrImage: String(m?.qrImage || ""),
+    }));
   }
   await setDoc(doc(db, "users", userId), payload, { merge: true });
 }
@@ -114,13 +123,13 @@ export function calculateSuggestedTransfers(balances = []) {
 
   for (const b of balances) {
     const net = Number(Number(b.net || 0).toFixed(2));
-    if (net < -0.01) {
+    if (net < -0.004) {
       debtors.push({
         userId: b.userId || b.id,
         userName: b.displayName || "成員",
         amount: Math.abs(net),
       });
-    } else if (net > 0.01) {
+    } else if (net > 0.004) {
       creditors.push({
         userId: b.userId || b.id,
         userName: b.displayName || "成員",
@@ -143,7 +152,7 @@ export function calculateSuggestedTransfers(balances = []) {
       Math.min(debtor.amount, creditor.amount).toFixed(2)
     );
 
-    if (transferAmt > 0.01) {
+    if (transferAmt > 0) {
       transfers.push({
         fromUserId: debtor.userId,
         fromUserName: debtor.userName,
@@ -156,8 +165,8 @@ export function calculateSuggestedTransfers(balances = []) {
     debtor.amount = Number((debtor.amount - transferAmt).toFixed(2));
     creditor.amount = Number((creditor.amount - transferAmt).toFixed(2));
 
-    if (debtor.amount <= 0.01) i += 1;
-    if (creditor.amount <= 0.01) j += 1;
+    if (debtor.amount <= 0.004) i += 1;
+    if (creditor.amount <= 0.004) j += 1;
   }
 
   return transfers;

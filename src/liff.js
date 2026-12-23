@@ -1,6 +1,7 @@
 import liff from "@line/liff";
 import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
-import { db } from "./firebase";
+import { auth, db } from "./firebase";
+import { signInWithCustomToken } from "firebase/auth";
 
 const LIFF_ID = import.meta.env.VITE_LIFF_ID;
 
@@ -31,6 +32,29 @@ export async function initLiffAndGetUser() {
   }
 
   const profile = await liff.getProfile();
+
+  // LINE 身分橋接：換 Firebase custom token，讓 Firestore 規則能驗身分
+  try {
+    const idToken = liff.getIDToken();
+    if (idToken && auth.currentUser?.uid !== profile.userId) {
+      const res = await fetch(
+        "https://split-auth.justin20051102.workers.dev/auth/line",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ idToken }),
+        }
+      );
+      const data = await res.json();
+      if (res.ok && data.token) {
+        await signInWithCustomToken(auth, data.token);
+      } else {
+        console.warn("auth bridge failed", data);
+      }
+    }
+  } catch (e) {
+    console.warn("auth bridge error", e);
+  }
   const userRef = doc(db, "users", profile.userId);
   const snap = await getDoc(userRef);
   const existingData = snap.exists() ? snap.data() : {};

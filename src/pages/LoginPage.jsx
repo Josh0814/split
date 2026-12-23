@@ -129,7 +129,7 @@ export default function LoginPage({ onLineLogin, onJoinWithInviteCode, loading =
             }}
           >
             <li>免下載，點連結就能加入群組</li>
-            <li>平分、比例、個別金額都能算</li>
+            <li>平分、個別金額都能算</li>
             <li>旅程結束自動算出最少轉帳</li>
           </ul>
         </div>
