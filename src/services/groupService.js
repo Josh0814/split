@@ -139,7 +139,7 @@ export async function joinGroupByInviteCode({ inviteCode, user }) {
 /**
  * 取得使用者所參與的所有群組
  */
-export async function getUserGroups(userId) {
+export async function getUserGroups(userId, includeArchived = false) {
   if (!userId) return [];
 
   const memberQuery = query(
@@ -162,7 +162,9 @@ export async function getUserGroups(userId) {
     })
   );
 
-  return groupDocs.filter((g) => g && g.status !== "archived");
+  return groupDocs.filter(
+    (g) => g && (includeArchived || g.status !== "archived")
+  );
 }
 
 /**
@@ -233,6 +235,32 @@ export async function updateGroupDeadline({ groupId, settlementDeadline }) {
 }
 
 /**
+ * 封存群組：主畫面與跨群組統計不再計入，資料完整保留
+ */
+export async function archiveGroup(groupId) {
+  if (!groupId) {
+    throw new Error("缺少群組 ID。");
+  }
+  await updateDoc(doc(db, "groups", groupId), {
+    status: "archived",
+    updatedAt: serverTimestamp(),
+  });
+}
+
+/**
+ * 還原已封存群組
+ */
+export async function unarchiveGroup(groupId) {
+  if (!groupId) {
+    throw new Error("缺少群組 ID。");
+  }
+  await updateDoc(doc(db, "groups", groupId), {
+    status: "active",
+    updatedAt: serverTimestamp(),
+  });
+}
+
+/**
  * 退出群組：移除該成員在 groupMembers 的紀錄
  */
 export async function leaveGroup({ groupId, userId }) {
@@ -276,6 +304,7 @@ export async function deleteGroup(groupId) {
     "expenses",
     "splitDetails",
     "settlements",
+    "activities",
   ];
 
   for (const colName of collectionsToClean) {

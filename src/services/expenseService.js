@@ -20,6 +20,7 @@ export async function addExpenseWithEqualSplit({
   payer,
   participants,
   expenseDate,
+  receiptImage,
 }) {
   const numericAmount = Number(amount);
   if (!title.trim()) {
@@ -44,6 +45,7 @@ export async function addExpenseWithEqualSplit({
     splitType: "equal",
     participantIds: participants.map((p) => p.userId),
     expenseDate: expenseDate || new Date().toISOString().slice(0, 10),
+    ...(receiptImage ? { receiptImage } : {}),
     createdAt: serverTimestamp(),
   });
 
@@ -84,6 +86,7 @@ export async function addExpenseWithCustomSplit({
   payer,
   customSplits,
   expenseDate,
+  receiptImage,
 }) {
   const numericAmount = Number(amount);
   if (!title.trim()) {
@@ -126,6 +129,7 @@ export async function addExpenseWithCustomSplit({
     splitType: "exact",
     participantIds: validSplits.map((s) => s.userId),
     expenseDate: expenseDate || new Date().toISOString().slice(0, 10),
+    ...(receiptImage ? { receiptImage } : {}),
     createdAt: serverTimestamp(),
   });
 
@@ -161,6 +165,7 @@ export async function updateExpense({
   participants = [],
   customSplits = [],
   expenseDate,
+  receiptImage,
 }) {
   if (!expenseId) {
     throw new Error("缺少帳目 ID。");
@@ -197,6 +202,7 @@ export async function updateExpense({
       splitType: "equal",
       participantIds: participants.map((p) => p.userId),
       ...(expenseDate ? { expenseDate } : {}),
+      ...(receiptImage !== undefined ? { receiptImage } : {}),
       updatedAt: serverTimestamp(),
     });
 
@@ -251,6 +257,7 @@ export async function updateExpense({
       splitType: "exact",
       participantIds: validSplits.map((s) => s.userId),
       ...(expenseDate ? { expenseDate } : {}),
+      ...(receiptImage !== undefined ? { receiptImage } : {}),
       updatedAt: serverTimestamp(),
     });
 
