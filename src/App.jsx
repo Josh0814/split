@@ -3657,18 +3657,25 @@ export default function App() {
                             <div
                               style={{
                                 display: "flex",
-                                justifyContent: "space-between",
-                                alignItems: "center",
-                                gap: "0.5rem",
-                                flexWrap: "wrap",
+                                flexDirection: "column",
+                                gap: "0.6rem",
                               }}
                             >
-                              <span>
-                                <strong>{t.fromUserName}</strong> →{" "}
-                                <strong>{t.toUserName}</strong>{" "}
-                                <strong style={{ color: "#fbbf24" }}>
-                                  {formatNTD(t.amount)}
-                                </strong>
+                              <span
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  flexWrap: "wrap",
+                                  gap: "0.45rem",
+                                }}
+                              >
+                                <span>
+                                  <strong>{t.fromUserName}</strong> →{" "}
+                                  <strong>{t.toUserName}</strong>{" "}
+                                  <strong style={{ color: "#fbbf24" }}>
+                                    {formatNTD(t.amount)}
+                                  </strong>
+                                </span>
                                 {pendingSettlement && (
                                   <span
                                     style={{
@@ -3738,11 +3745,21 @@ export default function App() {
                                 <div
                                   style={{
                                     display: "flex",
+                                    justifyContent: "flex-end",
                                     alignItems: "center",
-                                    gap: "0.45rem",
+                                    gap: "0.5rem",
                                     flexWrap: "wrap",
                                   }}
                                 >
+                                  <span
+                                    style={{
+                                      fontSize: "0.8rem",
+                                      color: "#9ca3af",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    實收 NT$
+                                  </span>
                                   <input
                                     type="number"
                                     min="1"
@@ -3750,9 +3767,9 @@ export default function App() {
                                     step="1"
                                     className="input-dark"
                                     style={{
-                                      width: "110px",
+                                      width: "100px",
                                       textAlign: "right",
-                                      padding: "0.35rem 0.5rem",
+                                      padding: "0.35rem 0.55rem",
                                     }}
                                     aria-label="實際收到金額"
                                     title="實際收到金額（可部分收款）"
