@@ -12,13 +12,13 @@ export const SUPPORTED_CURRENCIES = [
 const CACHE_KEY = "split_helper_twd_rates_v1";
 const CACHE_TTL_MS = 60 * 60 * 1000;
 
-export async function fetchRatesToTwd() {
+export async function fetchRatesToTwd(force = false) {
   const fallbackRates = Object.fromEntries(
     SUPPORTED_CURRENCIES.map((c) => [c.code, c.defaultRate])
   );
 
   try {
-    const cachedRaw = sessionStorage.getItem(CACHE_KEY);
+    const cachedRaw = force ? null : sessionStorage.getItem(CACHE_KEY);
     if (cachedRaw) {
       const cached = JSON.parse(cachedRaw);
       if (

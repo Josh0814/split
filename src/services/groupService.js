@@ -111,6 +111,9 @@ export async function joinGroupByInviteCode({ inviteCode, user }) {
 
   const groupDoc = snap.docs[0];
   const groupData = { id: groupDoc.id, ...groupDoc.data() };
+  if (groupData.status === "archived") {
+    throw new Error("此群組已封存，請先請群組成員還原後再加入。");
+  }
 
   const memberId = `${groupDoc.id}_${user.userId}`;
   const memberRef = doc(db, "groupMembers", memberId);
@@ -288,34 +291,4 @@ export async function leaveGroup({ groupId, userId }) {
     snap.docs.forEach((d) => batch.delete(d.ref));
     await batch.commit();
   }
-}
-
-/**
- * 刪除整個群組並清除其關聯的所有成員、帳目、分攤明細與結算紀錄 (BUG-04)
- */
-export async function deleteGroup(groupId) {
-  if (!groupId) {
-    throw new Error("缺少群組 ID。");
-  }
-
-  const batch = writeBatch(db);
-  const collectionsToClean = [
-    "groupMembers",
-    "expenses",
-    "splitDetails",
-    "settlements",
-    "activities",
-  ];
-
-  for (const colName of collectionsToClean) {
-    const snap = await getDocs(
-      query(collection(db, colName), where("groupId", "==", groupId))
-    );
-    snap.docs.forEach((d) => {
-      batch.delete(d.ref);
-    });
-  }
-
-  batch.delete(doc(db, "groups", groupId));
-  await batch.commit();
 }
