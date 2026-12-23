@@ -16,6 +16,8 @@ import {
   addGuestMemberToGroup,
   leaveGroup,
   deleteGroup,
+  archiveGroup,
+  unarchiveGroup,
   updateGroupDeadline,
 } from "./services/groupService";
 import {
@@ -39,6 +41,7 @@ import {
   fetchRatesToTwd,
   formatForeignAmount,
 } from "./services/currencyService";
+import { logActivity, getGroupActivities } from "./services/activityService";
 import LoginPage from "./pages/LoginPage";
 import GroupInviteQrCode from "./components/GroupInviteQrCode";
 import "./App.css";
@@ -232,11 +235,25 @@ function parseExpenseCategoryAndTitle(rawTitle = "") {
   return { category: "餐飲", title: String(rawTitle) };
 }
 
+const EXPENSE_CATEGORIES = ["餐飲", "交通", "住宿", "門票", "購物", "其他"];
+
+// 篩選用分類：無 [分類] 前綴的舊帳目歸「其他」（不影響編輯流程的預設餐飲）
+function getExpenseFilterCategory(exp) {
+  const match = String(exp?.title || "").match(/^\[([^\]]+)\]\s*/);
+  if (match && EXPENSE_CATEGORIES.includes(match[1])) return match[1];
+  return "其他";
+}
+
+function splitMemoryKey(groupId, userId) {
+  return `split-memory:${groupId}:${userId}`;
+}
+
 export default function App() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [groups, setGroups] = useState([]);
+  const [archivedGroups, setArchivedGroups] = useState([]);
   const [groupSnapshots, setGroupSnapshots] = useState({});
   const [activeGroup, setActiveGroup] = useState(null);
   const [groupSubTab, setGroupSubTab] = useState("overview");
@@ -247,6 +264,8 @@ export default function App() {
   const [expenses, setExpenses] = useState([]);
   const [splitDetails, setSplitDetails] = useState([]);
   const [settlements, setSettlements] = useState([]);
+  const [activities, setActivities] = useState([]);
+  const [partialAmounts, setPartialAmounts] = useState({});
   const [expandedExpenseIds, setExpandedExpenseIds] = useState([]);
 
   const [modalMode, setModalMode] = useState(null);
@@ -270,6 +289,9 @@ export default function App() {
   const [settlingPeerKey, setSettlingPeerKey] = useState("");
   const [actionMsg, setActionMsg] = useState("");
   const [leavingGroup, setLeavingGroup] = useState(false);
+  const [archivingGroup, setArchivingGroup] = useState(false);
+  const [expenseSearch, setExpenseSearch] = useState("");
+  const [expenseCategoryFilter, setExpenseCategoryFilter] = useState("全部");
   const [deletingGroup, setDeletingGroup] = useState(false);
 
   const [expenseTitle, setExpenseTitle] = useState("");
@@ -285,6 +307,7 @@ export default function App() {
   const [selectedParticipantIds, setSelectedParticipantIds] = useState([]);
   const [splitMode, setSplitMode] = useState("equal");
   const [customAmounts, setCustomAmounts] = useState({});
+  const [receiptImage, setReceiptImage] = useState("");
 
   // BUG-12: 按 Esc 關閉彈窗
   useEffect(() => {
@@ -338,18 +361,110 @@ export default function App() {
     setEditingExpenseId(null);
     setExpenseTitle("");
     setExpenseAmount("");
-    setExpenseCategory("餐飲");
     setExpenseCurrency("TWD");
     setExchangeRateInput("1");
-    setSplitMode("equal");
     setCustomAmounts({});
+    setReceiptImage("");
     setExpenseFormError("");
-    setPaidByUserId(
-      members.find((m) => m.userId === user?.userId)?.userId ||
-        members[0]?.userId ||
-        ""
+
+    // 常用分攤記憶：帶入上次新增帳目的分類／付款人／分攤方式／成員
+    let memory = null;
+    try {
+      if (activeGroup?.id && user?.userId) {
+        const raw = localStorage.getItem(
+          splitMemoryKey(activeGroup.id, user.userId)
+        );
+        if (raw) memory = JSON.parse(raw);
+      }
+    } catch {
+      memory = null;
+    }
+    const memberIds = members.map((m) => m.userId || m.id);
+    const rememberedParticipants = Array.isArray(memory?.participantIds)
+      ? memory.participantIds.filter((id) => memberIds.includes(id))
+      : [];
+
+    setExpenseCategory(
+      EXPENSE_CATEGORIES.includes(memory?.category)
+        ? memory.category
+        : "餐飲"
     );
-    setSelectedParticipantIds(members.map((m) => m.userId || m.id));
+    setSplitMode(memory?.splitMode === "exact" ? "exact" : "equal");
+    setPaidByUserId(
+      memberIds.includes(memory?.paidByUserId)
+        ? memory.paidByUserId
+        : members.find((m) => m.userId === user?.userId)?.userId ||
+            members[0]?.userId ||
+            ""
+    );
+    setSelectedParticipantIds(
+      rememberedParticipants.length > 0 ? rememberedParticipants : memberIds
+    );
+  }
+
+  function saveSplitMemory() {
+    try {
+      if (!activeGroup?.id || !user?.userId) return;
+      const participantIds =
+        splitMode === "exact"
+          ? members
+              .filter((m) => toSafeNumber(customAmounts[m.userId]) > 0)
+              .map((m) => m.userId || m.id)
+          : selectedParticipantIds;
+      localStorage.setItem(
+        splitMemoryKey(activeGroup.id, user.userId),
+        JSON.stringify({
+          participantIds,
+          splitMode,
+          category: expenseCategory,
+          paidByUserId,
+        })
+      );
+    } catch {
+      // localStorage 不可用時忽略，不影響新增帳目
+    }
+  }
+
+  // 活動紀錄：寫入失敗不擋主流程（activityService 內部已 catch）
+  function logAct(type, message, amount, groupId = activeGroup?.id) {
+    if (!groupId || !user) return;
+    logActivity({
+      groupId,
+      type,
+      actorId: user.userId,
+      actorName: user.displayName,
+      message,
+      amount,
+    });
+  }
+
+  function exportExpensesCsv() {
+    if (!activeGroup || expenses.length === 0) return;
+    const escapeCsv = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const header = ["日期", "分類", "名稱", "金額(TWD)", "付款人", "分攤人數", "分攤方式"];
+    const rows = expenses.map((exp) => [
+      exp.expenseDate || formatExpenseDateTime(exp.createdAt).slice(0, 10),
+      getExpenseFilterCategory(exp),
+      parseExpenseCategoryAndTitle(exp.title).title,
+      toSafeNumber(exp.amount),
+      exp.paidByName || "",
+      exp.participantIds?.length || 0,
+      exp.splitType === "exact" ? "個別分攤" : "平均分攤",
+    ]);
+    const csv =
+      "\uFEFF" +
+      [header, ...rows].map((r) => r.map(escapeCsv).join(",")).join("\r\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const safeName = String(activeGroup.name || "群組").replace(/[\\/:*?"<>|]/g, "_");
+    a.href = url;
+    a.download = `${safeName}_帳目_${getTodayDateStr()}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setActionMsg("已匯出 CSV");
   }
 
   function startEditExpense(exp) {
@@ -362,6 +477,7 @@ export default function App() {
     setExpenseCurrency("TWD");
     setExchangeRateInput("1");
     setPaidByUserId(exp.paidBy || exp.payerId || "");
+    setReceiptImage(exp.receiptImage || "");
     setExpenseFormError("");
 
     const relatedSplits = splitDetails.filter((s) => s.expenseId === exp.id);
@@ -578,8 +694,10 @@ export default function App() {
   }
 
   async function loadGroupsAndStats(userId, currentUserObj = user) {
-    const list = await getUserGroups(userId);
+    const allGroups = await getUserGroups(userId, true);
+    const list = allGroups.filter((g) => g.status !== "archived");
     setGroups(list);
+    setArchivedGroups(allGroups.filter((g) => g.status === "archived"));
     const now = new Date();
     const myName = currentUserObj?.displayName || "";
 
@@ -690,6 +808,12 @@ export default function App() {
           amount: item.amount,
           status: "pending_recipient",
         });
+        logAct(
+          "settlement_report",
+          `回報已轉帳給 ${item.toUserName}，待對方確認`,
+          item.amount,
+          item.groupId
+        );
       }
 
       setActionMsg(
@@ -729,6 +853,12 @@ export default function App() {
     try {
       for (const st of pendingItems) {
         await confirmSettlement(st.id);
+        logAct(
+          "settlement_confirm",
+          `確認收到 ${st.fromUserName} 的款項`,
+          st.amount,
+          st.groupId
+        );
       }
 
       const confirmedPendingIds = new Set(pendingItems.map((st) => st.id));
@@ -743,6 +873,12 @@ export default function App() {
             amount: item.amount,
             status: "confirmed",
           });
+          logAct(
+            "settlement_confirm",
+            `確認收到 ${item.fromUserName} 的款項`,
+            item.amount,
+            item.groupId
+          );
         }
       }
 
@@ -777,18 +913,22 @@ export default function App() {
     setPaymentImageMap({});
     setSplitDetails([]);
     setSettlements([]);
+    setActivities([]);
+    setPartialAmounts({});
 
     try {
-      const [mList, eList, spList, stList] = await Promise.all([
+      const [mList, eList, spList, stList, actList] = await Promise.all([
         getGroupMembers(group.id),
         getGroupExpenses(group.id),
         getGroupSplitDetails(group.id),
         getGroupSettlements(group.id),
+        getGroupActivities(group.id),
       ]);
       setMembers(mList);
       setExpenses(eList);
       setSplitDetails(spList);
       setSettlements(stList);
+      setActivities(actList);
       setPaidByUserId(
         mList.find((m) => m.userId === currentUser?.userId)?.userId ||
           mList[0]?.userId ||
@@ -853,6 +993,7 @@ export default function App() {
 
     try {
       await deleteExpense(exp.id);
+      logAct("expense_delete", `刪除帳目「${exp.title}」`, exp.amount);
       if (editingExpenseId === exp.id) {
         resetExpenseForm();
         setShowAddExpense(false);
@@ -908,6 +1049,54 @@ export default function App() {
       setActionMsg(err.message || "退出群組失敗，請稍後再試");
     } finally {
       setLeavingGroup(false);
+    }
+  }
+
+  async function handleArchiveGroup() {
+    if (!activeGroup || !user || archivingGroup) return;
+    const unsettled = calcBalances(
+      members,
+      expenses,
+      splitDetails,
+      settlements
+    ).some((b) => Math.abs(toSafeNumber(b.net)) > 0.01);
+    const confirmed = window.confirm(
+      unsettled
+        ? `「${activeGroup.name}」尚有未結清款項。封存後將不計入主畫面與跨群組統計，資料會完整保留，可隨時還原。確定要封存嗎？`
+        : `確定要封存「${activeGroup.name}」嗎？封存後不計入主畫面與跨群組統計，資料會完整保留，可隨時還原。`
+    );
+    if (!confirmed) return;
+    setArchivingGroup(true);
+    try {
+      const archivedName = activeGroup.name;
+      await archiveGroup(activeGroup.id);
+      logAct("group_archive", `封存群組「${archivedName}」`);
+      setActiveGroup(null);
+      setMembers([]);
+      setExpenses([]);
+      setSplitDetails([]);
+      setSettlements([]);
+      await loadGroupsAndStats(user.userId);
+      setActionMsg(`已封存「${archivedName}」，可在主畫面下方還原`);
+    } catch (err) {
+      setActionMsg(err.message || "封存群組失敗，請稍後再試");
+    } finally {
+      setArchivingGroup(false);
+    }
+  }
+
+  async function handleUnarchiveGroup(group) {
+    if (!group || !user || archivingGroup) return;
+    setArchivingGroup(true);
+    try {
+      await unarchiveGroup(group.id);
+      logAct("group_unarchive", `還原群組「${group.name}」`, undefined, group.id);
+      await loadGroupsAndStats(user.userId);
+      setActionMsg(`已還原「${group.name}」`);
+    } catch (err) {
+      setActionMsg(err.message || "還原群組失敗，請稍後再試");
+    } finally {
+      setArchivingGroup(false);
     }
   }
 
@@ -1188,6 +1377,35 @@ export default function App() {
     };
   }, [groups, groupSnapshots]);
 
+  const expenseCategoryStats = useMemo(() => {
+    const stats = Object.fromEntries(
+      EXPENSE_CATEGORIES.map((cat) => [cat, { count: 0, totalCents: 0 }])
+    );
+    for (const exp of expenses) {
+      const cat = getExpenseFilterCategory(exp);
+      stats[cat].count += 1;
+      stats[cat].totalCents += toCents(exp.amount);
+    }
+    return stats;
+  }, [expenses]);
+
+  const filteredExpenses = useMemo(() => {
+    const keyword = expenseSearch.trim().toLowerCase();
+    return expenses.filter((exp) => {
+      if (
+        expenseCategoryFilter !== "全部" &&
+        getExpenseFilterCategory(exp) !== expenseCategoryFilter
+      ) {
+        return false;
+      }
+      if (!keyword) return true;
+      return (
+        String(exp.title || "").toLowerCase().includes(keyword) ||
+        String(exp.paidByName || "").toLowerCase().includes(keyword)
+      );
+    });
+  }, [expenses, expenseSearch, expenseCategoryFilter]);
+
   const balances = useMemo(
     () =>
       activeGroup
@@ -1396,6 +1614,7 @@ export default function App() {
                     { id: "overview", label: "總覽" },
                     { id: "expenses", label: "帳目" },
                     { id: "settle", label: "結算" },
+                    { id: "activity", label: "紀錄" },
                     { id: "invite", label: "邀請" },
                     { id: "settings", label: "設定" },
                   ].map((tab) => (
@@ -1940,6 +2159,46 @@ export default function App() {
                 輸入邀請碼加入
               </button>
             </div>
+
+            {archivedGroups.length > 0 && (
+              <div style={{ marginTop: "1.75rem" }}>
+                <h3 style={{ margin: "0 0 0.65rem", color: "#9ca3af" }}>
+                  已封存群組（{archivedGroups.length}）
+                </h3>
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "0.55rem",
+                  }}
+                >
+                  {archivedGroups.map((g) => (
+                    <div
+                      key={g.id}
+                      className="card-surface"
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: "0.75rem",
+                        opacity: 0.75,
+                      }}
+                    >
+                      <span style={{ fontWeight: 700 }}>{g.name}</span>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ whiteSpace: "nowrap" }}
+                        disabled={archivingGroup}
+                        onClick={() => handleUnarchiveGroup(g)}
+                      >
+                        {archivingGroup ? "處理中..." : "還原"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </>
         ) : (
           <>
@@ -2326,6 +2585,15 @@ export default function App() {
                   <h2 style={{ margin: 0, fontSize: "1.25rem" }}>
                     帳目明細（{expenses.length} 筆）
                   </h2>
+                  <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={expenses.length === 0}
+                    onClick={exportExpensesCsv}
+                  >
+                    匯出 CSV
+                  </button>
                   <button
                     type="button"
                     className="btn btn-primary"
@@ -2341,6 +2609,56 @@ export default function App() {
                   >
                     {showAddExpense ? "收起表單" : "＋ 新增帳目"}
                   </button>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "0.55rem",
+                  }}
+                >
+                  <input
+                    type="search"
+                    className="input-dark"
+                    placeholder="搜尋帳目名稱或付款人"
+                    value={expenseSearch}
+                    onChange={(e) => setExpenseSearch(e.target.value)}
+                  />
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      gap: "0.45rem",
+                    }}
+                  >
+                    {["全部", ...EXPENSE_CATEGORIES].map((cat) => {
+                      const stat =
+                        cat === "全部"
+                          ? {
+                              count: expenses.length,
+                              totalCents: expenses.reduce(
+                                (sum, exp) => sum + toCents(exp.amount),
+                                0
+                              ),
+                            }
+                          : expenseCategoryStats[cat];
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          className={`chip-btn ${
+                            expenseCategoryFilter === cat ? "active" : ""
+                          }`}
+                          onClick={() => setExpenseCategoryFilter(cat)}
+                        >
+                          {cat} {formatNTD(fromCents(stat.totalCents))}（
+                          {stat.count} 筆）
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 {showAddExpense && (
@@ -2360,6 +2678,8 @@ export default function App() {
                           displayName: user.displayName,
                         };
 
+                      let savedTitle = "";
+                      let savedAmount = 0;
                       try {
                         if (splitMode === "equal") {
                           const rawForeignTotal = roundByCurrency(
@@ -2377,6 +2697,8 @@ export default function App() {
                                 )})`
                               : "";
                           const formattedTitle = `[${expenseCategory}] ${expenseTitle.trim()}${foreignSuffix}`;
+                          savedTitle = formattedTitle;
+                          savedAmount = convertedTwdTotal;
                           const parts = members.filter((m) =>
                             selectedParticipantIds.includes(m.userId)
                           );
@@ -2390,6 +2712,7 @@ export default function App() {
                               payer,
                               splitType: "equal",
                               participants: parts,
+                              receiptImage,
                             });
                           } else {
                             await addExpenseWithEqualSplit({
@@ -2398,6 +2721,7 @@ export default function App() {
                               amount: convertedTwdTotal,
                               payer,
                               participants: parts,
+                              receiptImage: receiptImage || undefined,
                             });
                           }
                         } else {
@@ -2443,6 +2767,8 @@ export default function App() {
                                 )})`
                               : "";
                           const formattedTitle = `[${expenseCategory}] ${expenseTitle.trim()}${foreignSuffix}`;
+                          savedTitle = formattedTitle;
+                          savedAmount = finalTotalTwd;
 
                           if (editingExpenseId) {
                             await updateExpense({
@@ -2453,6 +2779,7 @@ export default function App() {
                               payer,
                               splitType: "exact",
                               customSplits: customListTwd,
+                              receiptImage,
                             });
                           } else {
                             await addExpenseWithCustomSplit({
@@ -2461,11 +2788,18 @@ export default function App() {
                               amount: finalTotalTwd,
                               payer,
                               customSplits: customListTwd,
+                              receiptImage: receiptImage || undefined,
                             });
                           }
                         }
 
                         const isEdit = Boolean(editingExpenseId);
+                        logAct(
+                          isEdit ? "expense_update" : "expense_create",
+                          `${isEdit ? "編輯" : "新增"}帳目「${savedTitle}」`,
+                          savedAmount
+                        );
+                        if (!isEdit) saveSplitMemory();
                         resetExpenseForm();
                         setShowAddExpense(false);
                         setActionMsg(isEdit ? "已更新帳目" : "已新增帳目");
@@ -2890,6 +3224,86 @@ export default function App() {
                       </div>
                     )}
 
+                    <div style={{ marginBottom: "0.9rem" }}>
+                      <label
+                        style={{
+                          fontSize: "0.85rem",
+                          color: "#9ca3af",
+                          display: "block",
+                          marginBottom: "0.4rem",
+                        }}
+                      >
+                        收據照片（選填）
+                      </label>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: "0.6rem",
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="input-dark"
+                          style={{ maxWidth: "260px" }}
+                          onChange={async (e) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = "";
+                            if (!file) return;
+                            try {
+                              const compressed =
+                                await compressImageToDataUrl(file);
+                              setReceiptImage(compressed);
+                            } catch (err) {
+                              setExpenseFormError(
+                                err.message || "收據照片讀取失敗"
+                              );
+                            }
+                          }}
+                        />
+                        {receiptImage && (
+                          <>
+                            <img
+                              src={receiptImage}
+                              alt="收據照片預覽"
+                              style={{
+                                width: "52px",
+                                height: "52px",
+                                objectFit: "cover",
+                                borderRadius: "8px",
+                                border: "1px solid #374151",
+                                cursor: "pointer",
+                              }}
+                              title="點擊放大查看收據"
+                              onClick={() =>
+                                setPreviewQrData({
+                                  name: expenseTitle || "帳目",
+                                  title: "收據照片",
+                                  image: receiptImage,
+                                  link: "",
+                                })
+                              }
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{
+                                padding: "0.25rem 0.6rem",
+                                fontSize: "0.78rem",
+                                color: "#f87171",
+                                borderColor: "rgba(248,113,113,0.4)",
+                              }}
+                              onClick={() => setReceiptImage("")}
+                            >
+                              移除照片
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
                     <div style={{ display: "flex", gap: "0.5rem" }}>
                       <button
                         type="submit"
@@ -2917,7 +3331,18 @@ export default function App() {
                   </form>
                 )}
 
-                {expenses.map((exp) => {
+                {filteredExpenses.length === 0 && (
+                  <div
+                    className="card-surface"
+                    style={{ color: "#9ca3af", textAlign: "center" }}
+                  >
+                    {expenses.length === 0
+                      ? "尚無帳目，點「＋ 新增帳目」開始記帳"
+                      : "沒有符合搜尋或分類的帳目"}
+                  </div>
+                )}
+
+                {filteredExpenses.map((exp) => {
                   const createdText = formatExpenseDateTime(exp.createdAt);
                   const isExpanded =
                     Boolean(exp.id) && expandedExpenseIds.includes(exp.id);
@@ -3069,6 +3494,40 @@ export default function App() {
                                   </strong>
                                 </div>
                               ))}
+                            </div>
+                          )}
+
+                          {exp.receiptImage && (
+                            <div style={{ marginTop: "0.75rem" }}>
+                              <div
+                                style={{
+                                  fontSize: "0.82rem",
+                                  color: "#9ca3af",
+                                  marginBottom: "0.4rem",
+                                }}
+                              >
+                                收據照片（點擊放大）
+                              </div>
+                              <img
+                                src={exp.receiptImage}
+                                alt={`${exp.title} 收據照片`}
+                                style={{
+                                  width: "96px",
+                                  height: "96px",
+                                  objectFit: "cover",
+                                  borderRadius: "10px",
+                                  border: "1px solid #374151",
+                                  cursor: "pointer",
+                                }}
+                                onClick={() =>
+                                  setPreviewQrData({
+                                    name: exp.title,
+                                    title: `${exp.title} 收據照片`,
+                                    image: exp.receiptImage,
+                                    link: "",
+                                  })
+                                }
+                              />
                             </div>
                           )}
                         </div>
@@ -3276,55 +3735,144 @@ export default function App() {
                               </span>
 
                               {isRecipient ? (
-                                <button
-                                  type="button"
-                                  className="btn btn-success"
+                                <div
                                   style={{
-                                    whiteSpace: "nowrap",
-                                    flexShrink: 0,
-                                  }}
-                                  onClick={async () => {
-                                    const confirmed = window.confirm(
-                                      `確定已收到「${t.fromUserName}」的 ${formatNTD(
-                                        t.amount
-                                      )} 並標記為已結清嗎？`
-                                    );
-                                    if (!confirmed) return;
-
-                                    try {
-                                      if (pendingSettlement?.id) {
-                                        await confirmSettlement(
-                                          pendingSettlement.id
-                                        );
-                                      } else {
-                                        await recordSettlement({
-                                          groupId: activeGroup.id,
-                                          ...t,
-                                          status: "confirmed",
-                                        });
-                                      }
-                                      setActionMsg(
-                                        pendingSettlement
-                                          ? `已確認收到 ${t.fromUserName} 的還款，標記為已結清`
-                                          : "已確認收款並標記為已結清"
-                                      );
-                                      await openGroup(
-                                        activeGroup,
-                                        user,
-                                        "settle"
-                                      );
-                                      await loadGroupsAndStats(user.userId);
-                                    } catch (err) {
-                                      setActionMsg(
-                                        err.message || "確認結清失敗"
-                                      );
-                                    }
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: "0.45rem",
+                                    flexWrap: "wrap",
                                   }}
                                 >
-                                  {pendingSettlement
-                                    ? "確認收到款項（結清）"
-                                    : "確認已收款"}
-                                </button>
+                                  <input
+                                    type="number"
+                                    min="1"
+                                    max={t.amount}
+                                    step="1"
+                                    className="input-dark"
+                                    style={{
+                                      width: "110px",
+                                      textAlign: "right",
+                                      padding: "0.35rem 0.5rem",
+                                    }}
+                                    aria-label="實際收到金額"
+                                    title="實際收到金額（可部分收款）"
+                                    value={
+                                      partialAmounts[
+                                        `${t.fromUserId}_${t.toUserId}`
+                                      ] ?? String(t.amount)
+                                    }
+                                    onChange={(e) =>
+                                      setPartialAmounts((prev) => ({
+                                        ...prev,
+                                        [`${t.fromUserId}_${t.toUserId}`]:
+                                          e.target.value,
+                                      }))
+                                    }
+                                  />
+                                  <button
+                                    type="button"
+                                    className="btn btn-success"
+                                    style={{
+                                      whiteSpace: "nowrap",
+                                      flexShrink: 0,
+                                    }}
+                                    onClick={async () => {
+                                      const raw =
+                                        partialAmounts[
+                                          `${t.fromUserId}_${t.toUserId}`
+                                        ];
+                                      const payAmount =
+                                        raw === undefined || raw === ""
+                                          ? t.amount
+                                          : Number(raw);
+                                      if (
+                                        !Number.isFinite(payAmount) ||
+                                        payAmount <= 0
+                                      ) {
+                                        setActionMsg(
+                                          "實際收到金額必須大於 0"
+                                        );
+                                        return;
+                                      }
+                                      if (payAmount > t.amount + 0.001) {
+                                        setActionMsg(
+                                          `實際收到金額不可超過應收 ${formatNTD(
+                                            t.amount
+                                          )}`
+                                        );
+                                        return;
+                                      }
+                                      const isPartial =
+                                        payAmount < t.amount - 0.001;
+                                      const confirmed = window.confirm(
+                                        isPartial
+                                          ? `確定已收到「${t.fromUserName}」的部分款項 ${formatNTD(
+                                              payAmount
+                                            )} 嗎？剩餘 ${formatNTD(
+                                              t.amount - payAmount
+                                            )} 將繼續掛待結清。`
+                                          : `確定已收到「${t.fromUserName}」的 ${formatNTD(
+                                              t.amount
+                                            )} 並標記為已結清嗎？`
+                                      );
+                                      if (!confirmed) return;
+
+                                      try {
+                                        if (pendingSettlement?.id && !isPartial) {
+                                          await confirmSettlement(
+                                            pendingSettlement.id
+                                          );
+                                        } else {
+                                          if (pendingSettlement?.id) {
+                                            await deleteSettlement(
+                                              pendingSettlement.id
+                                            );
+                                          }
+                                          await recordSettlement({
+                                            groupId: activeGroup.id,
+                                            ...t,
+                                            amount: payAmount,
+                                            status: "confirmed",
+                                          });
+                                        }
+                                        logAct(
+                                          "settlement_confirm",
+                                          isPartial
+                                            ? `確認收到 ${t.fromUserName} 的部分款項，剩餘 ${formatNTD(
+                                                t.amount - payAmount
+                                              )} 待結清`
+                                            : `確認收到 ${t.fromUserName} 的款項`,
+                                          payAmount
+                                        );
+                                        setActionMsg(
+                                          isPartial
+                                            ? `已確認收到部分款項 ${formatNTD(
+                                                payAmount
+                                              )}，剩餘 ${formatNTD(
+                                                t.amount - payAmount
+                                              )} 繼續待結清`
+                                            : pendingSettlement
+                                            ? `已確認收到 ${t.fromUserName} 的還款，標記為已結清`
+                                            : "已確認收款並標記為已結清"
+                                        );
+                                        await openGroup(
+                                          activeGroup,
+                                          user,
+                                          "settle"
+                                        );
+                                        await loadGroupsAndStats(user.userId);
+                                      } catch (err) {
+                                        setActionMsg(
+                                          err.message || "確認結清失敗"
+                                        );
+                                      }
+                                    }}
+                                  >
+                                    {pendingSettlement
+                                      ? "確認收到款項（結清）"
+                                      : "確認已收款"}
+                                  </button>
+                                </div>
                               ) : isPayer ? (
                                 pendingSettlement ? (
                                   <div
@@ -3395,6 +3943,11 @@ export default function App() {
                                           ...t,
                                           status: "pending_recipient",
                                         });
+                                        logAct(
+                                          "settlement_report",
+                                          `回報已轉帳給 ${t.toUserName}，待對方確認`,
+                                          t.amount
+                                        );
                                         setActionMsg(
                                           `已送出「我已轉帳」，需由 ${t.toUserName} 確認後才會變更為已結清`
                                         );
@@ -3750,6 +4303,11 @@ export default function App() {
                                       if (!ok) return;
                                       try {
                                         await deleteSettlement(st.id);
+                                        logAct(
+                                          "settlement_undo",
+                                          `復原結清紀錄（${st.fromUserName} → ${st.toUserName}）`,
+                                          st.amount
+                                        );
                                         setActionMsg("已復原該筆結清紀錄");
                                         await openGroup(
                                           activeGroup,
@@ -3774,6 +4332,68 @@ export default function App() {
                     </div>
                   )}
                 </div>
+              </div>
+            )}
+
+            {groupSubTab === "activity" && (
+              <div className="card-surface">
+                <h3 style={{ marginTop: 0 }}>活動紀錄</h3>
+                {activities.length === 0 ? (
+                  <p style={{ color: "#9ca3af", margin: 0 }}>
+                    尚無活動紀錄。新增帳目、確認收款等操作會記錄在這裡。
+                  </p>
+                ) : (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "0.55rem",
+                    }}
+                  >
+                    {activities.map((act) => (
+                      <div
+                        key={act.id}
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: "0.6rem",
+                          flexWrap: "wrap",
+                          padding: "0.55rem 0.7rem",
+                          borderRadius: "8px",
+                          backgroundColor: "#0f1115",
+                          border: "1px solid #232730",
+                          fontSize: "0.88rem",
+                        }}
+                      >
+                        <span>
+                          <strong>{act.actorName || "成員"}</strong>{" "}
+                          {act.message}
+                          {act.amount !== undefined &&
+                            act.amount !== null && (
+                              <strong
+                                style={{
+                                  color: "#fbbf24",
+                                  marginLeft: "0.4rem",
+                                }}
+                              >
+                                {formatNTD(act.amount)}
+                              </strong>
+                            )}
+                        </span>
+                        <span
+                          style={{
+                            fontSize: "0.8rem",
+                            color: "#9ca3af",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {formatExpenseDateTime(act.createdAt)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -4047,6 +4667,35 @@ export default function App() {
                       </button>
                     )}
                   </div>
+                </div>
+
+                <div
+                  style={{
+                    paddingTop: "1rem",
+                    marginBottom: "1.25rem",
+                    borderTop: "1px solid #232730",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: "0.75rem",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 700 }}>封存群組</div>
+                    <div style={{ fontSize: "0.84rem", color: "#9ca3af" }}>
+                      封存後不計入主畫面與跨群組統計，資料完整保留，可在主畫面下方還原
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={archivingGroup}
+                    style={{ whiteSpace: "nowrap" }}
+                    onClick={handleArchiveGroup}
+                  >
+                    {archivingGroup ? "封存中..." : "封存群組"}
+                  </button>
                 </div>
 
                 <div
@@ -4530,7 +5179,7 @@ export default function App() {
             style={{ textAlign: "center", maxWidth: "360px" }}
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 style={{ marginTop: 0 }}>{previewQrData.name} 的收款照片</h3>
+            <h3 style={{ marginTop: 0 }}>{previewQrData.title || `${previewQrData.name} 的收款照片`}</h3>
             <img
               src={previewQrData.image}
               alt={`${previewQrData.name} 收款照片`}

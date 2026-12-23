@@ -1,0 +1,93 @@
+rules_version = '2';
+
+// ⚠️ 警告：此規則檔尚未部署，請勿直接部署。
+// 現行前端只有 LINE 登入、未使用 Firebase Auth，request.auth 為 null，
+// 直接部署會擋掉所有現有存取。部署前必須先完成身分橋接
+// （LINE id token 換 Firebase custom token），詳見 docs/firestore-rules-design.md。
+//
+// 設計前提：custom token 的 uid = LINE userId，且 groupMembers 文件 ID
+// 為 `${groupId}_${userId}`（手動成員 guest_* 無法登入，不適用）。
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isGroupMember(groupId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/groupMembers/$(groupId + '_' + request.auth.uid));
+    }
+
+    function isValidAmount(value) {
+      return value is number && value > 0 && value <= 10000000;
+    }
+
+    // 使用者個人資料：只能讀寫自己
+    match /users/{userId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && request.auth.uid == userId;
+      allow delete: if false;
+    }
+
+    // 群組：成員可讀；建立者建立；成員可更新（截止日、封存）；刪除限建立者
+    match /groups/{groupId} {
+      allow read: if isGroupMember(groupId);
+      allow create: if isSignedIn()
+        && request.resource.data.createdBy == request.auth.uid;
+      allow update: if isGroupMember(groupId);
+      allow delete: if isSignedIn()
+        && resource.data.createdBy == request.auth.uid;
+    }
+
+    // 群組成員：成員可讀；加入（建立自己的成員文件）或由成員新增手動成員；
+    // 退出只能刪自己的成員文件，刪除群組時建立者需另外處理（見設計文件）
+    match /groupMembers/{memberId} {
+      allow read: if isSignedIn()
+        && isGroupMember(resource.data.groupId);
+      allow create: if isSignedIn()
+        && (request.resource.data.userId == request.auth.uid
+            || isGroupMember(request.resource.data.groupId));
+      allow update: if isSignedIn()
+        && resource.data.userId == request.auth.uid;
+      allow delete: if isSignedIn()
+        && (resource.data.userId == request.auth.uid
+            || isGroupMember(resource.data.groupId));
+    }
+
+    // 帳目與分攤明細：群組成員可讀寫，金額需在合理範圍
+    match /expenses/{expenseId} {
+      allow read: if isGroupMember(resource.data.groupId);
+      allow create: if isGroupMember(request.resource.data.groupId)
+        && isValidAmount(request.resource.data.amount);
+      allow update: if isGroupMember(resource.data.groupId)
+        && isValidAmount(request.resource.data.amount);
+      allow delete: if isGroupMember(resource.data.groupId);
+    }
+
+    match /splitDetails/{splitId} {
+      allow read: if isGroupMember(resource.data.groupId);
+      allow create: if isGroupMember(request.resource.data.groupId);
+      allow update: if isGroupMember(resource.data.groupId);
+      allow delete: if isGroupMember(resource.data.groupId);
+    }
+
+    // 結算紀錄：群組成員可讀寫，金額需大於 0
+    match /settlements/{settlementId} {
+      allow read: if isGroupMember(resource.data.groupId);
+      allow create: if isGroupMember(request.resource.data.groupId)
+        && isValidAmount(request.resource.data.amount);
+      allow update: if isGroupMember(resource.data.groupId);
+      allow delete: if isGroupMember(resource.data.groupId);
+    }
+
+    // 活動紀錄：群組成員可讀與新增，不可修改；刪除限群組成員（刪群組清理）
+    match /activities/{activityId} {
+      allow read: if isGroupMember(resource.data.groupId);
+      allow create: if isGroupMember(request.resource.data.groupId)
+        && request.resource.data.actorId == request.auth.uid;
+      allow update: if false;
+      allow delete: if isGroupMember(resource.data.groupId);
+    }
+  }
+}
