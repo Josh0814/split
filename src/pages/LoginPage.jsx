@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-export default function LoginPage({ onLineLogin, onJoinWithInviteCode, loading = false, error = "" }) {
+export default function LoginPage({ onLineLogin, onGoogleLogin, onJoinWithInviteCode, loading = false, error = "" }) {
   const [inviteCode, setInviteCode] = useState("");
   const [joining, setJoining] = useState(false);
 
@@ -215,8 +215,8 @@ export default function LoginPage({ onLineLogin, onJoinWithInviteCode, loading =
           {/* 使用 Google 帳號登入 */}
           <button
             type="button"
-            disabled
-            title="目前以 LINE LIFF 登入為主"
+            onClick={onGoogleLogin}
+            disabled={loading || joining}
             style={{
               width: "100%",
               backgroundColor: "transparent",
@@ -226,11 +226,11 @@ export default function LoginPage({ onLineLogin, onJoinWithInviteCode, loading =
               padding: "18px 20px",
               fontSize: "16px",
               fontWeight: 600,
-              cursor: "not-allowed",
-              opacity: 0.65,
+              cursor: loading || joining ? "not-allowed" : "pointer",
+              opacity: loading || joining ? 0.7 : 1,
             }}
           >
-            使用 Google 帳號登入（LINE 授權中）
+            使用 Google 帳號登入
           </button>
 
           <div
