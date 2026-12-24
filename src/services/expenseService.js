@@ -58,14 +58,19 @@ export async function addExpenseWithEqualSplit({
     createdAt: serverTimestamp(),
   });
 
-  const totalCents = Math.round(numericAmount * 100);
   const count = participants.length;
+  // 台幣整數分攤：100 元三人分 = 34/33/33，不產生小數台幣
+  const isIntegerTotal = Number.isInteger(numericAmount);
+  const totalCents = Math.round(numericAmount * 100);
   const baseShareCents = Math.floor(totalCents / count);
   const remainderCents = totalCents - baseShareCents * count;
+  const baseShareInt = isIntegerTotal ? Math.floor(numericAmount / count) : 0;
+  const remainderInt = isIntegerTotal ? numericAmount - baseShareInt * count : 0;
 
   participants.forEach((member, idx) => {
-    const shareCents = baseShareCents + (idx === 0 ? remainderCents : 0);
-    const owedAmount = Number((shareCents / 100).toFixed(2));
+    const owedAmount = isIntegerTotal
+      ? baseShareInt + (idx < remainderInt ? 1 : 0)
+      : Number(((baseShareCents + (idx === 0 ? remainderCents : 0)) / 100).toFixed(2));
     const splitId = `${expenseRef.id}_${member.userId}`;
     const splitRef = doc(db, "splitDetails", splitId);
 
@@ -221,14 +226,18 @@ export async function updateExpense({
       updatedAt: serverTimestamp(),
     });
 
-    const totalCents = Math.round(numericAmount * 100);
     const count = participants.length;
+    const isIntegerTotal = Number.isInteger(numericAmount);
+    const totalCents = Math.round(numericAmount * 100);
     const baseShareCents = Math.floor(totalCents / count);
     const remainderCents = totalCents - baseShareCents * count;
+    const baseShareInt = isIntegerTotal ? Math.floor(numericAmount / count) : 0;
+    const remainderInt = isIntegerTotal ? numericAmount - baseShareInt * count : 0;
 
     participants.forEach((member, idx) => {
-      const shareCents = baseShareCents + (idx === 0 ? remainderCents : 0);
-      const owedAmount = Number((shareCents / 100).toFixed(2));
+      const owedAmount = isIntegerTotal
+        ? baseShareInt + (idx < remainderInt ? 1 : 0)
+        : Number(((baseShareCents + (idx === 0 ? remainderCents : 0)) / 100).toFixed(2));
       const splitId = `${expenseId}_${member.userId}`;
       const splitRef = doc(db, "splitDetails", splitId);
 

@@ -76,7 +76,10 @@ export async function initLiffAndGetUser() {
 
   const userPayload = {
     userId: profile.userId,
-    displayName: profile.displayName || "LINE 使用者",
+    displayName:
+      (existingData.displayNameCustom && existingData.displayName) ||
+      profile.displayName ||
+      "LINE 使用者",
     pictureUrl: profile.pictureUrl || "",
     updatedAt: serverTimestamp(),
   };
@@ -113,7 +116,11 @@ async function buildGoogleUser(gu) {
   const existingData = snap.exists() ? snap.data() : {};
   const payload = {
     userId: gu.uid,
-    displayName: gu.displayName || existingData.displayName || "Google 使用者",
+    displayName:
+      (existingData.displayNameCustom && existingData.displayName) ||
+      gu.displayName ||
+      existingData.displayName ||
+      "Google 使用者",
     pictureUrl: gu.photoURL || "",
     email: gu.email || existingData.email || "",
     provider: "google",
@@ -253,10 +260,19 @@ export async function shareGroupInvite({ groupName, inviteCode }) {
     return { sharedViaLine: true };
   }
 
+  // 站外：手機開 LINE 分享連結選好友/群組，電腦複製文字
   if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(shareText);
+    await navigator.clipboard.writeText(shareText).catch(() => {});
   }
-  return { sharedViaLine: false };
+  const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  if (isMobile) {
+    const opened = window.open(
+      `https://line.me/R/msg/text/?${encodeURIComponent(shareText)}`,
+      "_blank"
+    );
+    return { sharedViaLine: false, openedLineShare: Boolean(opened) };
+  }
+  return { sharedViaLine: false, openedLineShare: false };
 }
 
 /**
@@ -413,6 +429,12 @@ export async function sendPaymentReminderViaLine({
 
   if (navigator.clipboard?.writeText) {
     try { await navigator.clipboard.writeText(fallbackText); } catch {}
+  }
+  // 手機外部瀏覽器才開 LINE 分享連結（會喚起 LINE App）；
+  // 電腦開 line.me 會被導去 LINE 網頁登入，改為只複製文字
+  const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  if (!isMobile) {
+    return { sharedViaLine: false, openedLineShare: false };
   }
   const opened = window.open(
     `https://line.me/R/msg/text/?${encodeURIComponent(fallbackText)}`,

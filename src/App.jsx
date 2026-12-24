@@ -15,6 +15,8 @@ import {
   getUserGroups,
   getGroupMembers,
   addGuestMemberToGroup,
+  removeGuestMember,
+  updateDisplayName,
   leaveGroup,
   archiveGroup,
   unarchiveGroup,
@@ -316,6 +318,7 @@ export default function App() {
   const [paymentLinkInput, setPaymentLinkInput] = useState("");
   const [paymentQrInput, setPaymentQrInput] = useState("");
   const [paymentMethodsInput, setPaymentMethodsInput] = useState([]);
+  const [displayNameInput, setDisplayNameInput] = useState("");
   const [activePaymentMethodIdx, setActivePaymentMethodIdx] = useState(0);
   const [processingQr, setProcessingQr] = useState(false);
   const [deadlineInput, setDeadlineInput] = useState("");
@@ -344,6 +347,8 @@ export default function App() {
   const [invoiceStatus, setInvoiceStatus] = useState("");
   const [scanningInvoice, setScanningInvoice] = useState(false);
   const invoiceVideoRef = useRef(null);
+  const [invoiceLeftFound, setInvoiceLeftFound] = useState(false);
+  const invoiceScanAbortRef = useRef(null);
 
   // BUG-12: 按 Esc 關閉彈窗
   useEffect(() => {
@@ -497,11 +502,12 @@ export default function App() {
     setInvoiceStatus(
       `${source}辨識完成：${result.invoiceNo ? `發票 ${result.invoiceNo}・` : ""}${
         result.date ? `${result.date}・` : ""
-      }${result.total ? `總額 NT$ ${result.total}` : "總額未辨識，請手動填"}。請確認付款人與分攤後再儲存。`
+      }${result.total ? `總額 NT$ ${result.total}` : "總額未辨識，請手動填"}${itemNames.length ? `・明細 ${itemNames.length} 項` : ""}。請確認付款人與分攤後再儲存。`
     );
   }
 
   function resetExpenseForm() {
+    setInvoiceStatus("");
     setEditingExpenseId(null);
     setExpenseTitle("");
     setExpenseAmount("");
@@ -571,8 +577,8 @@ export default function App() {
 
   // 活動紀錄：寫入失敗不擋主流程（activityService 內部已 catch）
   function logAct(type, message, amount, groupId = activeGroup?.id) {
-    if (!groupId || !user) return;
-    logActivity({
+    if (!groupId || !user) return Promise.resolve();
+    return logActivity({
       groupId,
       type,
       actorId: user.userId,
@@ -1203,12 +1209,15 @@ export default function App() {
     );
     if (!confirmed) return;
 
+    const deletedTitle = exp.title;
+    const deletedAmount = exp.amount;
     try {
       await deleteExpense(exp.id);
       if (hasSettlements) {
         await Promise.all(settlements.map((st) => deleteSettlement(st.id)));
       }
-      logAct("expense_delete", `刪除帳目「${exp.title}」`, exp.amount);
+      // 等活動紀錄寫入完成再重載，避免紀錄分頁看不到刪除紀錄
+      await logAct("expense_delete", `刪除帳目「${deletedTitle}」`, deletedAmount);
       if (editingExpenseId === exp.id) {
         resetExpenseForm();
         setShowAddExpense(false);
@@ -1889,11 +1898,12 @@ export default function App() {
                     ? normalizePaymentMethods(user)
                     : [{ id: `pm_${Date.now()}`, label: "", account: "", qrImage: "" }]
                 );
+                setDisplayNameInput(user.displayName || "");
                 setModalError("");
                 setModalMode("payment");
               }}
             >
-              收款設定
+              個人設定
             </button>
             <button
               type="button"
@@ -2429,11 +2439,12 @@ export default function App() {
             </div>
 
             <div
-              style={{ marginTop: "1.25rem", display: "flex", gap: "0.65rem" }}
+              style={{ marginTop: "1.25rem", display: "flex", gap: "0.65rem", flexWrap: "wrap" }}
             >
               <button
                 type="button"
                 className="btn btn-primary"
+                style={{ flex: 1, minWidth: "150px", padding: "0.8rem 1rem", fontSize: "1rem" }}
                 onClick={() => {
                   setModalError("");
                   setModalMode("create");
@@ -2444,12 +2455,13 @@ export default function App() {
               <button
                 type="button"
                 className="btn btn-secondary"
+                style={{ flex: 1, minWidth: "150px", padding: "0.8rem 1rem", fontSize: "1rem", borderColor: "rgba(240,84,44,0.55)", color: "#fdba74" }}
                 onClick={() => {
                   setModalError("");
                   setModalMode("join");
                 }}
               >
-                輸入邀請碼加入
+                🎟️ 邀請碼加入群組
               </button>
             </div>
 
@@ -2522,6 +2534,31 @@ export default function App() {
 
             {groupSubTab === "overview" && (
               <>
+                <div
+                  className="card-surface"
+                  style={{
+                    marginBottom: "1rem",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: "0.65rem",
+                  }}
+                >
+                  <span style={{ fontSize: "0.9rem" }}>
+                    邀請朋友一起分帳，邀請碼{" "}
+                    <strong style={{ color: "#fdba74", letterSpacing: "0.08em" }}>
+                      {activeGroup.inviteCode}
+                    </strong>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setGroupSubTab("invite")}
+                  >
+                    邀請成員
+                  </button>
+                </div>
                 {deadlineStatus && transfers.length > 0 && (
                   <div
                     className="card-surface"
@@ -3131,21 +3168,43 @@ export default function App() {
                             disabled={scanningInvoice}
                             onClick={async () => {
                               setScanningInvoice(true);
-                              setInvoiceStatus("相機開啟中，請對準電子發票左側 QR…");
+                              setInvoiceLeftFound(false);
+                              setInvoiceStatus("相機開啟中，請先對準電子發票左側 QR…");
+                              const controller = new AbortController();
+                              invoiceScanAbortRef.current = controller;
                               try {
-                                // 等 video 元素渲染
                                 await new Promise((r) => setTimeout(r, 100));
-                                const result = await scanInvoiceWithCamera(invoiceVideoRef.current);
+                                const result = await scanInvoiceWithCamera(
+                                  invoiceVideoRef.current,
+                                  {
+                                    signal: controller.signal,
+                                    onLeftFound: () => {
+                                      setInvoiceLeftFound(true);
+                                      setInvoiceStatus("已讀到左側 QR（金額），請再對準右側 QR 讀品項明細，或按「跳過明細」。");
+                                    },
+                                  }
+                                );
                                 applyInvoiceResult(result, "QR 掃描");
                               } catch (err) {
                                 setInvoiceStatus("相機無法開啟（可能未授權），可改用上傳照片辨識。");
                               } finally {
                                 setScanningInvoice(false);
+                                setInvoiceLeftFound(false);
+                                invoiceScanAbortRef.current = null;
                               }
                             }}
                           >
                             {scanningInvoice ? "掃描中…" : "掃發票 QR"}
                           </button>
+                          {scanningInvoice && invoiceLeftFound && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              onClick={() => invoiceScanAbortRef.current?.abort()}
+                            >
+                              跳過明細
+                            </button>
+                          )}
                           <label className="btn btn-secondary" style={{ cursor: "pointer" }}>
                             上傳發票照片辨識
                             <input
@@ -4006,6 +4065,14 @@ export default function App() {
                         const isPayer = Boolean(
                           user?.userId && user.userId === t.fromUserId
                         );
+                        const recipientIsManual = String(
+                          t.toUserId || ""
+                        ).startsWith("guest_");
+                        const canConfirmOnBehalf = Boolean(
+                          recipientIsManual &&
+                            user?.userId &&
+                            activeGroup?.createdBy === user.userId
+                        );
                         const pendingSettlement = settlements.find(
                           (st) =>
                             st.status === "pending_recipient" &&
@@ -4115,7 +4182,7 @@ export default function App() {
                                 )}
                               </span>
 
-                              {isRecipient ? (
+                              {isRecipient || canConfirmOnBehalf ? (
                                 <div
                                   style={{
                                     display: "flex",
@@ -4157,7 +4224,15 @@ export default function App() {
                                     value={
                                       partialAmounts[
                                         `${t.fromUserId}_${t.toUserId}`
-                                      ] ?? String(t.amount)
+                                      ] ??
+                                      String(
+                                        pendingSettlement
+                                          ? Math.min(
+                                              pendingSettlement.amount,
+                                              t.amount
+                                            )
+                                          : t.amount
+                                      )
                                     }
                                     onChange={(e) =>
                                       setPartialAmounts((prev) => ({
@@ -4224,7 +4299,12 @@ export default function App() {
                                         ];
                                       const payAmount =
                                         raw === undefined || raw === ""
-                                          ? t.amount
+                                          ? pendingSettlement
+                                            ? Math.min(
+                                                pendingSettlement.amount,
+                                                t.amount
+                                              )
+                                            : t.amount
                                           : Number(raw);
                                       if (
                                         !Number.isFinite(payAmount) ||
@@ -4327,7 +4407,9 @@ export default function App() {
                                       }
                                     }}
                                   >
-                                    {pendingSettlement
+                                    {canConfirmOnBehalf && !isRecipient
+                                      ? `代 ${t.toUserName} 確認結清`
+                                      : pendingSettlement
                                       ? "確認收到款項（結清）"
                                       : "確認已收款"}
                                   </button>
@@ -4366,6 +4448,11 @@ export default function App() {
                                         try {
                                           await deleteSettlement(
                                             pendingSettlement.id
+                                          );
+                                          logAct(
+                                            "settlement_cancel_report",
+                                            `取消「我已轉帳」回報（給 ${t.toUserName}）`,
+                                            pendingSettlement.amount
                                           );
                                           setActionMsg(
                                             "已取消「我已轉帳」回報"
@@ -4926,6 +5013,8 @@ export default function App() {
                           setActionMsg("已取消分享");
                         } else if (result.sharedViaLine) {
                           setActionMsg("已透過 LINE 送出群組邀請！");
+                        } else if (result.openedLineShare) {
+                          setActionMsg("已開啟 LINE 分享，選好友或群組送出即可（文字也已複製備用）");
                         } else {
                           setActionMsg(
                             `已複製邀請連結與邀請碼（${activeGroup.inviteCode}）！`
@@ -4936,7 +5025,7 @@ export default function App() {
                       }
                     }}
                   >
-                    分享到 LINE / 複製邀請連結
+                    LINE 分享邀請（選好友／群組）
                   </button>
 
                   <GroupInviteQrCode
@@ -4947,7 +5036,7 @@ export default function App() {
                       }
                     }}
                   />
-                </div>
+                                </div>
 
                 <div className="card-surface">
                   <h3 style={{ marginTop: 0 }}>成員（{members.length}）</h3>
@@ -5046,14 +5135,61 @@ export default function App() {
                           }}
                         >
                           <span>{m.displayName}</span>
-                          <span
-                            style={{
-                              color: isGuestMember ? "#fbbf24" : "#22c58b",
-                              fontSize: "0.82rem",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {isGuestMember ? "手動成員" : "已加入"}
+                          <span style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                            <span
+                              style={{
+                                color: isGuestMember ? "#fbbf24" : "#22c58b",
+                                fontSize: "0.82rem",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {isGuestMember ? "手動成員" : "已加入"}
+                            </span>
+                            {isGuestMember &&
+                              activeGroup?.createdBy === user?.userId && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary"
+                                  style={{
+                                    padding: "0.15rem 0.55rem",
+                                    fontSize: "0.76rem",
+                                    color: "#f87171",
+                                    borderColor: "rgba(248,113,113,0.4)",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                  onClick={async () => {
+                                    const bal = balances.find(
+                                      (b) => b.userId === m.userId
+                                    );
+                                    if (bal && Math.abs(bal.net) > 0.01) {
+                                      setActionMsg(
+                                        `「${m.displayName}」尚有未結清餘額 ${formatNTD(Math.abs(bal.net))}，結清後才能移除`
+                                      );
+                                      return;
+                                    }
+                                    const ok = window.confirm(
+                                      `確定要移除手動成員「${m.displayName}」嗎？歷史帳目會保留顯示。`
+                                    );
+                                    if (!ok) return;
+                                    try {
+                                      await removeGuestMember({
+                                        groupId: activeGroup.id,
+                                        guestUserId: m.userId,
+                                      });
+                                      logAct(
+                                        "member_remove_guest",
+                                        `移除手動成員「${m.displayName}」`
+                                      );
+                                      setActionMsg(`已移除手動成員「${m.displayName}」`);
+                                      await openGroup(activeGroup, user, "invite");
+                                    } catch (err) {
+                                      setActionMsg(err.message || "移除失敗");
+                                    }
+                                  }}
+                                >
+                                  移除
+                                </button>
+                              )}
                           </span>
                         </div>
                       );
@@ -5454,6 +5590,13 @@ export default function App() {
                   }
                   const first = methods[0] || { account: "", qrImage: "" };
                   try {
+                    const newDisplayName = displayNameInput.trim();
+                    if (newDisplayName && newDisplayName !== user.displayName) {
+                      await updateDisplayName({
+                        userId: user.userId,
+                        displayName: newDisplayName,
+                      });
+                    }
                     await updateUserPaymentLink(
                       user.userId,
                       first.account,
@@ -5462,6 +5605,7 @@ export default function App() {
                     );
                     const updatedUser = {
                       ...user,
+                      displayName: newDisplayName || user.displayName,
                       paymentLink: first.account,
                       paymentQrImage: first.qrImage,
                       paymentMethods: methods,
@@ -5480,15 +5624,30 @@ export default function App() {
                       [user.userId]: methods,
                     }));
                     setModalMode(null);
-                    setActionMsg("已更新個人收款資訊！");
+                    setActionMsg("已更新個人設定！");
                   } catch (err) {
                     setActionMsg(err.message || "更新收款資訊失敗");
                   }
                 }}
               >
-                <h3 style={{ marginTop: 0 }}>個人收款資訊</h3>
-                <p style={{ fontSize: "0.82rem", color: "#9ca3af", marginTop: 0 }}>
-                  可存多個轉帳方式（最多 5 筆），結算頁會讓對方切換查看。
+                <h3 style={{ marginTop: 0 }}>個人設定</h3>
+                <label style={{ display: "block", fontSize: "0.85rem", fontWeight: 700, marginBottom: "0.35rem" }}>
+                  顯示名稱
+                </label>
+                <input
+                  type="text"
+                  className="input-dark"
+                  style={{ marginBottom: "0.35rem", width: "100%" }}
+                  placeholder="群組裡顯示的名字"
+                  maxLength={30}
+                  value={displayNameInput}
+                  onChange={(e) => setDisplayNameInput(e.target.value)}
+                />
+                <p style={{ fontSize: "0.8rem", color: "#9ca3af", marginTop: 0 }}>
+                  儲存後會同步到你所有群組的成員名稱，之後登入不會被 LINE／Google 名稱蓋掉。
+                </p>
+                <p style={{ fontSize: "0.82rem", color: "#9ca3af" }}>
+                  收款方式可存多個轉帳方式（最多 5 筆），結算頁會讓對方切換查看。
                 </p>
                 <select
                   className="input-dark"

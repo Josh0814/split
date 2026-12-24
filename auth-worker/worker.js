@@ -37,6 +37,7 @@ async function signCustomToken(sa, uid) {
   );
   return `${data}.${b64url(sig)}`;
 }
+
 export default {
   async fetch(req, env) {
     if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
