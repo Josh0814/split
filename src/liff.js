@@ -1,18 +1,20 @@
 import liff from "@line/liff";
 import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
 import { auth, db } from "./firebase";
-import { signInWithCustomToken, GoogleAuthProvider, signInWithPopup, signOut } from "firebase/auth";
+import { signInWithCustomToken, GoogleAuthProvider, signInWithPopup, signOut, signInAnonymously } from "firebase/auth";
 
 const LIFF_ID = import.meta.env.VITE_LIFF_ID;
 
-function getGuestUser() {
-  let guestId = sessionStorage.getItem("guest_user_id");
-  if (!guestId) {
-    guestId = `guest_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    sessionStorage.setItem("guest_user_id", guestId);
+async function getGuestUser() {
+  // 本機開發（無 LIFF ID）用匿名登入，讓 Firestore 規則能辨識身分
+  await auth.authStateReady();
+  let current = auth.currentUser;
+  if (!current) {
+    const cred = await signInAnonymously(auth);
+    current = cred.user;
   }
   return {
-    userId: guestId,
+    userId: current.uid,
     displayName: "測試訪客",
     pictureUrl: "",
     isGuest: true,
@@ -107,6 +109,7 @@ export async function initLiffAndGetUser() {
     paymentMethods: existingData.paymentMethods || [],
     provider: "line",
     email: existingData.email || "",
+    personalInviteCode: existingData.personalInviteCode || "",
   };
 }
 
@@ -145,6 +148,7 @@ async function buildGoogleUser(gu) {
     paymentLink: existingData.paymentLink || "",
     paymentQrImage: existingData.paymentQrImage || "",
     paymentMethods: existingData.paymentMethods || [],
+    personalInviteCode: existingData.personalInviteCode || "",
   };
 }
 

@@ -45,6 +45,12 @@ import {
 } from "./services/currencyService";
 import { logActivity, getGroupActivities } from "./services/activityService";
 import {
+  createInvite,
+  getMyPendingInvites,
+  respondInvite,
+  ensurePersonalInviteCode,
+} from "./services/inviteService";
+import {
   decodeQrFromImageFile,
   scanInvoiceWithCamera,
   ocrReceipt,
@@ -319,6 +325,11 @@ export default function App() {
   const [paymentQrInput, setPaymentQrInput] = useState("");
   const [paymentMethodsInput, setPaymentMethodsInput] = useState([]);
   const [displayNameInput, setDisplayNameInput] = useState("");
+  const [pendingInvites, setPendingInvites] = useState([]);
+  const [inviteEmailInput, setInviteEmailInput] = useState("");
+  const [invitePersonalCodeInput, setInvitePersonalCodeInput] = useState("");
+  const [myPersonalCode, setMyPersonalCode] = useState("");
+  const [activityLimit, setActivityLimit] = useState(50);
   const [activePaymentMethodIdx, setActivePaymentMethodIdx] = useState(0);
   const [processingQr, setProcessingQr] = useState(false);
   const [deadlineInput, setDeadlineInput] = useState("");
@@ -349,6 +360,12 @@ export default function App() {
   const invoiceVideoRef = useRef(null);
   const [invoiceLeftFound, setInvoiceLeftFound] = useState(false);
   const invoiceScanAbortRef = useRef(null);
+
+  useEffect(() => {
+    if (!user?.userId) return;
+    getMyPendingInvites(user).then(setPendingInvites).catch(() => {});
+    ensurePersonalInviteCode(user).then(setMyPersonalCode).catch(() => {});
+  }, [user?.userId]);
 
   // BUG-12: 按 Esc 關閉彈窗
   useEffect(() => {
@@ -423,7 +440,9 @@ export default function App() {
   const homeGroupIdsKey = groups.map((g) => g.id).join(",");
   useEffect(() => {
     if (!user?.userId || !homeGroupIdsKey) return;
-    const ids = homeGroupIdsKey.split(",").slice(0, 30);
+    const allIds = homeGroupIdsKey.split(",");
+    const chunks = [];
+    for (let i = 0; i < allIds.length; i += 30) chunks.push(allIds.slice(i, i + 30));
     let timer = null;
     let first = true;
     const schedule = () => {
@@ -433,12 +452,14 @@ export default function App() {
         loadGroupsAndStats(user.userId, user).catch(() => {});
       }, 800);
     };
-    const unsubs = ["expenses", "splitDetails", "settlements", "groupMembers"].map(
+    const unsubs = ["expenses", "splitDetails", "settlements", "groupMembers"].flatMap(
       (col) =>
-        onSnapshot(
-          query(collection(db, col), where("groupId", "in", ids)),
-          schedule,
-          () => {}
+        chunks.map((ids) =>
+          onSnapshot(
+            query(collection(db, col), where("groupId", "in", ids)),
+            schedule,
+            () => {}
+          )
         )
     );
     const t = setTimeout(() => { first = false; }, 1500);
@@ -1201,10 +1222,13 @@ export default function App() {
 
   async function handleDeleteExpense(exp) {
     if (!activeGroup || !user || !exp?.id) return;
-    const hasSettlements = settlements.length > 0;
+    const confirmedSettlements = settlements.filter(
+      (st) => st.status === "confirmed"
+    );
+    const hasSettlements = confirmedSettlements.length > 0;
     const confirmed = window.confirm(
       hasSettlements
-        ? `確定要刪除「${exp.title}（${formatNTD(exp.amount)}）」嗎？此群組已有結算紀錄，刪除帳目會一併清除本群組的結算紀錄並重新計算餘額，無法復原。`
+        ? `確定要刪除「${exp.title}（${formatNTD(exp.amount)}）」嗎？此群組已有已確認的結算紀錄，刪除帳目會一併清除已確認結算（待確認回報保留）並重新計算餘額，無法復原。`
         : `確定要刪除「${exp.title}（${formatNTD(exp.amount)}）」嗎？刪除後分攤與結算會自動重新計算。`
     );
     if (!confirmed) return;
@@ -1214,7 +1238,9 @@ export default function App() {
     try {
       await deleteExpense(exp.id);
       if (hasSettlements) {
-        await Promise.all(settlements.map((st) => deleteSettlement(st.id)));
+        await Promise.all(
+          confirmedSettlements.map((st) => deleteSettlement(st.id))
+        );
       }
       // 等活動紀錄寫入完成再重載，避免紀錄分頁看不到刪除紀錄
       await logAct("expense_delete", `刪除帳目「${deletedTitle}」`, deletedAmount);
@@ -1955,6 +1981,34 @@ export default function App() {
 
         {!activeGroup ? (
           <>
+            {pendingInvites.length > 0 && (
+              <div className="card-surface" style={{ marginBottom: "1rem", borderColor: "rgba(240,84,44,0.5)" }}>
+                <div style={{ fontWeight: 700, marginBottom: "0.5rem" }}>
+                  📩 你有 {pendingInvites.length} 個群組邀請
+                </div>
+                {pendingInvites.map((inv) => (
+                  <div key={inv.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem", padding: "0.4rem 0" }}>
+                    <span style={{ fontSize: "0.9rem" }}>{inv.inviterName} 邀請你加入「{inv.groupName}」</span>
+                    <span style={{ display: "flex", gap: "0.4rem" }}>
+                      <button type="button" className="btn btn-primary" onClick={async () => {
+                        try {
+                          await respondInvite(inv, user, true);
+                          setPendingInvites((prev) => prev.filter((x) => x.id !== inv.id));
+                          setActionMsg(`已加入「${inv.groupName}」`);
+                          await loadGroupsAndStats(user.userId, user);
+                        } catch (err) { setActionMsg(err.message || "接受邀請失敗"); }
+                      }}>接受</button>
+                      <button type="button" className="btn btn-secondary" onClick={async () => {
+                        try {
+                          await respondInvite(inv, user, false);
+                          setPendingInvites((prev) => prev.filter((x) => x.id !== inv.id));
+                        } catch (err) { setActionMsg(err.message || "拒絕邀請失敗"); }
+                      }}>拒絕</button>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
             <div style={{ marginBottom: "1.25rem" }}>
               <h1 style={{ margin: 0, fontSize: "1.6rem" }}>
                 嗨，{user.displayName}
@@ -4945,7 +4999,7 @@ export default function App() {
                       gap: "0.55rem",
                     }}
                   >
-                    {activities.slice(0, 50).map((act) => (
+                    {activities.slice(0, activityLimit).map((act) => (
                       <div
                         key={act.id}
                         style={{
@@ -4987,6 +5041,12 @@ export default function App() {
                         </span>
                       </div>
                     ))}
+                    {activities.length > activityLimit && (
+                      <button type="button" className="btn btn-secondary"
+                        onClick={() => setActivityLimit((n) => n + 50)}>
+                        載入更多紀錄（已顯示 {activityLimit} / {activities.length}）
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -5036,7 +5096,48 @@ export default function App() {
                       }
                     }}
                   />
-                                </div>
+                  <div style={{ marginTop: "1rem", borderTop: "1px solid #232730", paddingTop: "0.9rem" }}>
+                    <div style={{ fontWeight: 700, marginBottom: "0.4rem" }}>用 Email 邀請</div>
+                    <p style={{ color: "#9ca3af", fontSize: "0.82rem", marginTop: 0 }}>
+                      對方需已用該 email 登入過；邀請送到站內，對方接受才加入，7 天內有效。
+                    </p>
+                    <form onSubmit={async (e) => {
+                      e.preventDefault();
+                      try {
+                        const r = await createInvite({ groupId: activeGroup.id, email: inviteEmailInput.trim(), inviterName: user.displayName });
+                        setInviteEmailInput("");
+                        setActionMsg(`已邀請 ${r.inviteeName || "對方"}，等待對方在站內接受`);
+                      } catch (err) { setActionMsg(err.message || "邀請失敗"); }
+                    }} style={{ display: "flex", gap: "0.5rem" }}>
+                      <input type="email" className="input-dark" placeholder="對方 email" value={inviteEmailInput} onChange={(e) => setInviteEmailInput(e.target.value)} required />
+                      <button type="submit" className="btn btn-secondary" style={{ whiteSpace: "nowrap" }}>邀請</button>
+                    </form>
+                    <div style={{ fontWeight: 700, margin: "1rem 0 0.4rem" }}>用個人邀請碼邀請</div>
+                    <p style={{ color: "#9ca3af", fontSize: "0.82rem", marginTop: 0 }}>
+                      LINE 登入者沒有 email 也能用，請對方提供他的個人邀請碼。
+                    </p>
+                    <form onSubmit={async (e) => {
+                      e.preventDefault();
+                      try {
+                        const r = await createInvite({ groupId: activeGroup.id, personalCode: invitePersonalCodeInput.trim(), inviterName: user.displayName });
+                        setInvitePersonalCodeInput("");
+                        setActionMsg(`已邀請 ${r.inviteeName || "對方"}，等待對方在站內接受`);
+                      } catch (err) { setActionMsg(err.message || "邀請失敗"); }
+                    }} style={{ display: "flex", gap: "0.5rem" }}>
+                      <input type="text" className="input-dark" placeholder="對方個人邀請碼" style={{ textTransform: "uppercase" }} value={invitePersonalCodeInput} onChange={(e) => setInvitePersonalCodeInput(e.target.value)} required />
+                      <button type="submit" className="btn btn-secondary" style={{ whiteSpace: "nowrap" }}>邀請</button>
+                    </form>
+                    {myPersonalCode && (
+                      <p style={{ color: "#9ca3af", fontSize: "0.85rem", marginBottom: 0 }}>
+                        我的個人邀請碼：<strong style={{ color: "#fdba74", letterSpacing: "0.08em" }}>{myPersonalCode}</strong>
+                        <button type="button" className="btn btn-secondary" style={{ marginLeft: "0.5rem", padding: "0.15rem 0.55rem", fontSize: "0.76rem" }}
+                          onClick={async () => { await navigator.clipboard.writeText(myPersonalCode).catch(() => {}); setActionMsg("已複製個人邀請碼"); }}>
+                          複製
+                        </button>
+                      </p>
+                    )}
+                  </div>
+                </div>
 
                 <div className="card-surface">
                   <h3 style={{ marginTop: 0 }}>成員（{members.length}）</h3>

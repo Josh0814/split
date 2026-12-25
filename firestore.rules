@@ -104,6 +104,24 @@ service cloud.firestore {
       allow delete: if isGroupMember(resource.data.groupId);
     }
 
+    // 站內邀請：建立限後端 Worker；被邀請者/邀請者可讀，被邀請者可更新狀態
+    match /invites/{inviteId} {
+      allow read: if isSignedIn()
+        && (resource.data.inviteeUserId == request.auth.uid
+            || resource.data.inviterId == request.auth.uid
+            || (request.auth.token.email != null
+                && resource.data.inviteeEmail == request.auth.token.email));
+      allow create: if false;
+      allow update: if isSignedIn()
+        && resource.data.expiresAtMs > request.time.toMillis()
+        && (resource.data.inviteeUserId == request.auth.uid
+            || (request.auth.token.email != null
+                && resource.data.inviteeEmail == request.auth.token.email));
+      allow delete: if isSignedIn()
+        && (resource.data.inviteeUserId == request.auth.uid
+            || resource.data.inviterId == request.auth.uid);
+    }
+
     // 活動紀錄：群組成員可讀與新增，不可修改；刪除限群組成員（刪群組清理）
     match /activities/{activityId} {
       allow read: if isGroupMember(resource.data.groupId);
