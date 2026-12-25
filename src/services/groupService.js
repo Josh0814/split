@@ -292,3 +292,40 @@ export async function leaveGroup({ groupId, userId }) {
     await batch.commit();
   }
 }
+
+/**
+ * 移除手動成員（僅供群組建立者在 UI 呼叫；有未結清餘額時 UI 會先擋下）
+ */
+export async function removeGuestMember({ groupId, guestUserId }) {
+  if (!groupId || !guestUserId) {
+    throw new Error("缺少群組或成員資訊。");
+  }
+  if (!String(guestUserId).startsWith("guest_")) {
+    throw new Error("只能移除手動成員。");
+  }
+  await deleteDoc(doc(db, "groupMembers", `${groupId}_${guestUserId}`));
+}
+
+/**
+ * 設定自己的顯示名稱：同步 users 文件與所有群組的成員名稱
+ */
+export async function updateDisplayName({ userId, displayName }) {
+  const name = (displayName || "").trim();
+  if (!userId || !name) {
+    throw new Error("請輸入顯示名稱。");
+  }
+  await setDoc(
+    doc(db, "users", userId),
+    { displayName: name, displayNameCustom: true, updatedAt: serverTimestamp() },
+    { merge: true }
+  );
+  const snap = await getDocs(
+    query(collection(db, "groupMembers"), where("userId", "==", userId))
+  );
+  if (!snap.empty) {
+    const batch = writeBatch(db);
+    snap.docs.forEach((d) => batch.update(d.ref, { displayName: name }));
+    await batch.commit();
+  }
+  return name;
+}

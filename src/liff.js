@@ -1,18 +1,20 @@
 import liff from "@line/liff";
 import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
 import { auth, db } from "./firebase";
-import { signInWithCustomToken } from "firebase/auth";
+import { signInWithCustomToken, GoogleAuthProvider, signInWithPopup, signOut, signInAnonymously } from "firebase/auth";
 
 const LIFF_ID = import.meta.env.VITE_LIFF_ID;
 
-function getGuestUser() {
-  let guestId = sessionStorage.getItem("guest_user_id");
-  if (!guestId) {
-    guestId = `guest_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    sessionStorage.setItem("guest_user_id", guestId);
+async function getGuestUser() {
+  // 本機開發（無 LIFF ID）用匿名登入，讓 Firestore 規則能辨識身分
+  await auth.authStateReady();
+  let current = auth.currentUser;
+  if (!current) {
+    const cred = await signInAnonymously(auth);
+    current = cred.user;
   }
   return {
-    userId: guestId,
+    userId: current.uid,
     displayName: "測試訪客",
     pictureUrl: "",
     isGuest: true,
@@ -28,6 +30,12 @@ export async function initLiffAndGetUser() {
   await liff.init({ liffId: LIFF_ID });
 
   if (!liff.isLoggedIn()) {
+    // Google 登入使用者：Firebase Auth session 還在就直接還原
+    await auth.authStateReady();
+    const gu = auth.currentUser;
+    if (gu && gu.providerData?.some((d) => d.providerId === "google.com")) {
+      return buildGoogleUser(gu);
+    }
     return null;
   }
 
@@ -35,6 +43,7 @@ export async function initLiffAndGetUser() {
 
   // LINE 身分橋接：換 Firebase custom token，讓 Firestore 規則能驗身分
   try {
+    await auth.authStateReady();
     const idToken = liff.getIDToken();
     if (idToken && auth.currentUser?.uid !== profile.userId) {
       const res = await fetch(
@@ -69,7 +78,10 @@ export async function initLiffAndGetUser() {
 
   const userPayload = {
     userId: profile.userId,
-    displayName: profile.displayName || "LINE 使用者",
+    displayName:
+      (existingData.displayNameCustom && existingData.displayName) ||
+      profile.displayName ||
+      "LINE 使用者",
     pictureUrl: profile.pictureUrl || "",
     updatedAt: serverTimestamp(),
   };
@@ -79,7 +91,13 @@ export async function initLiffAndGetUser() {
     userPayload.paymentLink = "";
   }
 
-  await setDoc(userRef, userPayload, { merge: true });
+  const unchanged =
+    snap.exists() &&
+    existingData.displayName === userPayload.displayName &&
+    (existingData.pictureUrl || "") === userPayload.pictureUrl;
+  if (!unchanged) {
+    await setDoc(userRef, userPayload, { merge: true });
+  }
 
   return {
     userId: profile.userId,
@@ -87,7 +105,57 @@ export async function initLiffAndGetUser() {
     pictureUrl: userPayload.pictureUrl,
     isGuest: false,
     paymentLink: existingData.paymentLink || "",
+    paymentQrImage: existingData.paymentQrImage || "",
+    paymentMethods: existingData.paymentMethods || [],
+    provider: "line",
+    email: existingData.email || "",
+    personalInviteCode: existingData.personalInviteCode || "",
   };
+}
+
+async function buildGoogleUser(gu) {
+  const userRef = doc(db, "users", gu.uid);
+  const snap = await getDoc(userRef);
+  const existingData = snap.exists() ? snap.data() : {};
+  const payload = {
+    userId: gu.uid,
+    displayName:
+      (existingData.displayNameCustom && existingData.displayName) ||
+      gu.displayName ||
+      existingData.displayName ||
+      "Google 使用者",
+    pictureUrl: gu.photoURL || "",
+    email: gu.email || existingData.email || "",
+    provider: "google",
+    updatedAt: serverTimestamp(),
+  };
+  if (!snap.exists()) {
+    payload.createdAt = serverTimestamp();
+    payload.paymentLink = "";
+  }
+  const unchanged =
+    snap.exists() &&
+    existingData.displayName === payload.displayName &&
+    (existingData.email || "") === payload.email;
+  if (!unchanged) await setDoc(userRef, payload, { merge: true });
+  return {
+    userId: gu.uid,
+    displayName: payload.displayName,
+    pictureUrl: payload.pictureUrl,
+    email: payload.email,
+    provider: "google",
+    isGuest: false,
+    paymentLink: existingData.paymentLink || "",
+    paymentQrImage: existingData.paymentQrImage || "",
+    paymentMethods: existingData.paymentMethods || [],
+    personalInviteCode: existingData.personalInviteCode || "",
+  };
+}
+
+export async function loginWithGoogle() {
+  const provider = new GoogleAuthProvider();
+  const cred = await signInWithPopup(auth, provider);
+  return buildGoogleUser(cred.user);
 }
 
 export async function loginWithLiff() {
@@ -102,6 +170,8 @@ export async function loginWithLiff() {
 
 export async function logoutLiff() {
   sessionStorage.removeItem("guest_user_id");
+  try { localStorage.removeItem("split-home-cache"); } catch {}
+  try { await signOut(auth); } catch {}
   if (LIFF_ID && liff.isLoggedIn()) {
     liff.logout();
   }
@@ -194,10 +264,19 @@ export async function shareGroupInvite({ groupName, inviteCode }) {
     return { sharedViaLine: true };
   }
 
+  // 站外：手機開 LINE 分享連結選好友/群組，電腦複製文字
   if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(shareText);
+    await navigator.clipboard.writeText(shareText).catch(() => {});
   }
-  return { sharedViaLine: false };
+  const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  if (isMobile) {
+    const opened = window.open(
+      `https://line.me/R/msg/text/?${encodeURIComponent(shareText)}`,
+      "_blank"
+    );
+    return { sharedViaLine: false, openedLineShare: Boolean(opened) };
+  }
+  return { sharedViaLine: false, openedLineShare: false };
 }
 
 /**
@@ -242,8 +321,9 @@ export async function sendPaymentReminderViaLine({
     .filter(Boolean)
     .join("\n");
 
-  // LINE 內建瀏覽器，或外部瀏覽器已用 LINE 登入，都嘗試開啟好友選擇器
-  if (LIFF_ID && (liff.isInClient() || liff.isLoggedIn())) {
+  // 只在 LINE 內建瀏覽器開啟好友選擇器；外部瀏覽器呼叫 shareTargetPicker
+  // 會跳 about:blank / access.line.me 登入頁，改走複製＋LINE 分享連結
+  if (LIFF_ID && liff.isInClient()) {
     await liff.ready;
 
     if (!liff.isApiAvailable("shareTargetPicker")) {
@@ -352,7 +432,17 @@ export async function sendPaymentReminderViaLine({
   }
 
   if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(fallbackText);
+    try { await navigator.clipboard.writeText(fallbackText); } catch {}
   }
-  return { sharedViaLine: false };
+  // 手機外部瀏覽器才開 LINE 分享連結（會喚起 LINE App）；
+  // 電腦開 line.me 會被導去 LINE 網頁登入，改為只複製文字
+  const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  if (!isMobile) {
+    return { sharedViaLine: false, openedLineShare: false };
+  }
+  const opened = window.open(
+    `https://line.me/R/msg/text/?${encodeURIComponent(fallbackText)}`,
+    "_blank"
+  );
+  return { sharedViaLine: false, openedLineShare: Boolean(opened) };
 }
